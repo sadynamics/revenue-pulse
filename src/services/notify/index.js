@@ -58,6 +58,10 @@ function readSandboxAllowed() {
   return /^(1|true|yes)$/i.test(process.env.NOTIFY_INCLUDE_SANDBOX || 'true');
 }
 
+function readShowDailyTotal() {
+  return /^(1|true|yes)$/i.test(process.env.NOTIFY_SHOW_DAILY_TOTAL || 'true');
+}
+
 function shouldNotify(event) {
   if (!event) return false;
 
@@ -78,6 +82,36 @@ function shouldNotify(event) {
 const userSinceStmt = db.prepare(
   'SELECT first_seen_ms FROM subscribers WHERE app_id = ? AND app_user_id = ?'
 );
+const historyStmt = db.prepare(`
+  SELECT id, type, period_type, price, price_usd, currency, event_timestamp_ms,
+         environment, cancel_reason, expiration_reason, product_id
+  FROM events
+  WHERE app_id = ? AND app_user_id = ?
+  ORDER BY event_timestamp_ms DESC, id DESC
+  LIMIT 12
+`);
+const earliestStmt = db.prepare(`
+  SELECT id, type, period_type, price, price_usd, currency, event_timestamp_ms,
+         environment, cancel_reason, expiration_reason, product_id
+  FROM events
+  WHERE app_id = ? AND app_user_id = ?
+  ORDER BY event_timestamp_ms ASC, id ASC
+  LIMIT 1
+`);
+const lifetimeNetAppStmt = db.prepare(`
+  SELECT
+    COALESCE(SUM(CASE WHEN type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE') THEN COALESCE(price_usd,0) ELSE 0 END), 0)
+    - COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS net
+  FROM events
+  WHERE environment = ? AND app_id = ?
+`);
+const lifetimeNetAllStmt = db.prepare(`
+  SELECT
+    COALESCE(SUM(CASE WHEN type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE') THEN COALESCE(price_usd,0) ELSE 0 END), 0)
+    - COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS net
+  FROM events
+  WHERE environment = ?
+`);
 
 function userSinceMs(event) {
   if (!event?.app_user_id) return null;
@@ -88,12 +122,55 @@ function userSinceMs(event) {
   }
 }
 
+function customerHistory(event) {
+  if (!event?.app_user_id) return [];
+  try {
+    const appId = event.app_id || '';
+    const recent = historyStmt.all(appId, event.app_user_id);
+    const earliest = earliestStmt.get(appId, event.app_user_id);
+    if (earliest && !recent.some((row) => row.id === earliest.id)) recent.push(earliest);
+    return recent;
+  } catch {
+    return [];
+  }
+}
+
+function todayNetUsdFor(appId, env) {
+  try {
+    const row = analytics.daily(1, appId || null, env)[0];
+    return row ? row.net_revenue : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function lifetimeNetUsdFor(appId, env) {
+  try {
+    const environment = env === 'sandbox' ? 'SANDBOX' : 'PRODUCTION';
+    const row = appId
+      ? lifetimeNetAppStmt.get(environment, appId)
+      : lifetimeNetAllStmt.get(environment);
+    return row ? row.net : 0;
+  } catch {
+    return 0;
+  }
+}
+
 async function handleIngestedEvent({ event }) {
   if (!telegram.isConfigured()) return;
   if (!shouldNotify(event)) return;
 
   const app = getAppById(event.app_id);
-  const text = formatEventMessage({ event, app, userSinceMs: userSinceMs(event) });
+  const showTotal = readShowDailyTotal();
+  const eventEnv = (event.environment || '').toUpperCase() === 'SANDBOX' ? 'sandbox' : 'production';
+  const text = formatEventMessage({
+    event,
+    app,
+    dailyTotalUsd: showTotal ? todayNetUsdFor(event.app_id, eventEnv) : null,
+    lifetimeTotalUsd: showTotal ? lifetimeNetUsdFor(event.app_id, eventEnv) : null,
+    userSinceMs: userSinceMs(event),
+    history: customerHistory(event),
+  });
 
   // REFUND/BILLING are higher signal — make sure they ring even if user has
   // muted normal renewals at the OS level. We do this by NOT setting silent.

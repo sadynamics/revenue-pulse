@@ -168,17 +168,20 @@ function pricePhrase(event) {
   const amount = Math.abs(Number(event.price) || 0);
   const currency = (event.currency || '').toUpperCase();
   const usd = Math.abs(Number(event.price_usd) || 0);
-  if (amount > 0 && currency && currency !== 'USD') {
-    const noDecimals = ['JPY', 'KRW', 'CLP', 'VND', 'IDR', 'ISK', 'HUF', 'PYG', 'XAF', 'XOF'].includes(currency);
-    const fmt = amount.toLocaleString('en-US', {
-      minimumFractionDigits: noDecimals ? 0 : 2,
-      maximumFractionDigits: noDecimals ? 0 : 2,
-    });
+  // SEK, NOK and DKK share "kr", so the code stays in the sentence: "SEK 299.00".
+  if (amount > 0 && (currency === 'SEK' || currency === 'NOK' || currency === 'DKK')) {
+    const fmt = amount.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     return `${currency} ${fmt}`;
   }
+  if (amount > 0 && currency && currency !== 'USD') return formatLocal(amount, currency);
   if (usd > 0) return formatUsd(usd);
   if (amount > 0) return formatUsd(amount);
   return '';
+}
+
+function mentionsBilling(event) {
+  const reason = `${event.cancel_reason || ''} ${event.expiration_reason || ''}`.toLowerCase();
+  return reason.includes('billing');
 }
 
 function activityLine(event) {
@@ -189,17 +192,17 @@ function activityLine(event) {
       if (!price) return event.period_type === 'TRIAL' ? 'Started a free trial' : `Started a subscription of ${plan}`;
       return `Started a subscription of ${plan} for ${price}`;
     case 'RENEWAL':
-      return price ? `Renewed ${plan} for ${price}` : `Renewed ${plan}`;
+      return `Renewed ${plan}`;
     case 'NON_RENEWING_PURCHASE':
       return price ? `Purchased ${plan} for ${price}` : `Purchased ${plan}`;
     case 'CANCELLATION':
-      return `Canceled ${plan}`;
+      return mentionsBilling(event) ? `Canceled ${plan} due to billing error` : `Canceled ${plan}`;
     case 'UNCANCELLATION':
       return `Reactivated ${plan}`;
     case 'EXPIRATION':
-      return `Expired ${plan}`;
+      return `Subscription expired to ${plan}`;
     case 'BILLING_ISSUE':
-      return `Billing issue on ${plan}`;
+      return `Billing error with ${plan}`;
     case 'SUBSCRIPTION_PAUSED':
       return `Paused ${plan}`;
     case 'REFUND':
@@ -221,36 +224,105 @@ function activityLine(event) {
   }
 }
 
-/**
- * One Telegram message per event, laid out like the customer card:
- *
- *   Tivimatu
- *   user since Apr 2026
- *
- *   App User ID
- *   $RCA····46c3
- *
- *   Started a subscription of yearly for SEK 299.00
- *   Apr 23 · App Store
- */
-export function formatEventMessage({ event, app, userSinceMs = null }) {
-  const appName = app?.name || event.app_id || 'App';
-  const lines = [`<b>${escapeHtml(appName)}</b>`];
-  const since = userSinceMs ? monthYear(userSinceMs) : '';
-  if (since) lines.push(`user since ${escapeHtml(since)}`);
+/** Short handle kept on the alert line. The card below uses the masked id. */
+function shortUser(id) {
+  if (!id) return '—';
+  const s = String(id);
+  if (s.length <= 12) return s;
+  return `${s.slice(0, 8)}…${s.slice(-4)}`;
+}
 
-  if (event.app_user_id) {
-    lines.push('');
-    lines.push('App User ID');
-    lines.push(`<code>${escapeHtml(maskUserId(event.app_user_id))}</code>`);
-  }
-
-  lines.push('');
-  lines.push(`<b>${escapeHtml(activityLine(event))}</b>`);
+function historyWhen(event) {
   const when = monthDay(event.event_timestamp_ms || Date.now());
   const sandbox = (event.environment || '').toUpperCase() === 'SANDBOX';
-  const where = [when, 'App Store', sandbox ? 'Sandbox' : null].filter(Boolean).join(' · ');
-  lines.push(escapeHtml(where));
+  return [when, 'App Store', sandbox ? 'Sandbox' : null].filter(Boolean).join(' · ');
+}
+
+/**
+ * Alert line stays as before (price, badge, today, all-time net). Under it,
+ * the customer's own timeline, newest first:
+ *
+ *   Renewed monthly
+ *   May 26 · App Store
+ *   Started a subscription of monthly for €9.99
+ *   Jan 16 · App Store
+ */
+export function formatEventMessage({
+  event,
+  app,
+  dailyTotalUsd = null,
+  lifetimeTotalUsd = null,
+  userSinceMs = null,
+  history = [],
+}) {
+  const meta = eventMeta(event.type);
+  const flag = countryFlag(event.country_code);
+  const product = event.product_id || '—';
+  const appName = app?.name || event.app_id || '—';
+  const bundle = app?.bundle_id || '—';
+  const envIsSandbox = (event.environment || '').toUpperCase() === 'SANDBOX';
+  const isLoss = meta.revenue === 'loss';
+
+  let amountChunk = '';
+  if (event.price_usd != null && event.price_usd !== 0) {
+    const usd = formatUsd(isLoss ? -Math.abs(event.price_usd) : event.price_usd);
+    amountChunk = `<code>${escapeHtml(usd)}</code>`;
+    if (event.currency && event.currency !== 'USD' && event.price) {
+      amountChunk += ` <i>(${escapeHtml(formatLocal(event.price, event.currency))})</i>`;
+    }
+  } else if (event.price && event.currency) {
+    const local = formatLocal(isLoss ? -Math.abs(event.price) : event.price, event.currency);
+    amountChunk = `<code>${escapeHtml(local)}</code>`;
+  }
+
+  const head = [
+    flag || '🌐',
+    `<b>${escapeHtml(product)}</b>`,
+    amountChunk,
+    `· ${meta.emoji} <b>${escapeHtml(meta.badge)}</b>`,
+  ].filter(Boolean).join(' ');
+
+  const subline = [
+    escapeHtml(appName),
+    'App Store',
+    timeAgo(event.event_timestamp_ms),
+    envIsSandbox ? 'SANDBOX' : null,
+  ].filter(Boolean).join(' · ');
+
+  const lines = [head, `<i>${subline}</i>`];
+  if (event.app_user_id) lines.push(`👤 <code>${escapeHtml(shortUser(event.app_user_id))}</code>`);
+  if (event.cancel_reason) lines.push(`💬 <i>${escapeHtml(event.cancel_reason)}</i>`);
+  else if (event.expiration_reason) lines.push(`💬 <i>${escapeHtml(event.expiration_reason)}</i>`);
+  if (bundle && bundle !== '—') lines.push(`<i>${escapeHtml(bundle)}</i>`);
+
+  if (dailyTotalUsd != null || lifetimeTotalUsd != null) {
+    lines.push('');
+    if (dailyTotalUsd != null) lines.push(`<i>Today: ${escapeHtml(formatUsd(dailyTotalUsd))} net</i>`);
+    if (lifetimeTotalUsd != null) lines.push(`<i>Total: ${escapeHtml(formatUsd(lifetimeTotalUsd))} net</i>`);
+  }
+
+  const timeline = Array.isArray(history) ? history : [];
+  const since = userSinceMs ? monthYear(userSinceMs) : '';
+  if (timeline.length || since || event.app_user_id) {
+    lines.push('');
+    lines.push(`<b>${escapeHtml(appName)}</b>`);
+    if (since) lines.push(`user since ${escapeHtml(since)}`);
+    if (event.app_user_id) {
+      lines.push('');
+      lines.push('App User ID');
+      lines.push(`<code>${escapeHtml(maskUserId(event.app_user_id))}</code>`);
+    }
+    for (const row of timeline) {
+      lines.push('');
+      lines.push(`<b>${escapeHtml(activityLine(row))}</b>`);
+      lines.push(escapeHtml(historyWhen(row)));
+    }
+    if (userSinceMs) {
+      lines.push('');
+      lines.push('<b>First seen</b>');
+      lines.push(escapeHtml(monthDay(userSinceMs)));
+    }
+  }
 
   return lines.join('\n');
 }

@@ -11,7 +11,7 @@
  */
 
 import { on } from '../bus.js';
-import { db } from '../db.js';
+import { db } from '../../db.js';
 import { getAppById, getApps } from '../apps.js';
 import * as analytics from '../analytics.js';
 import * as telegram from './telegram.js';

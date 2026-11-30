@@ -92,8 +92,9 @@ export function kpis(appId = null, env = 'production', mrrSeries = null) {
   const arr = mrr * 12;
   const trials = activeSubs.filter(s => s.period_type === 'TRIAL').length;
 
-  const last30 = now - 30 * DAY_MS;
-  const prev30 = now - 60 * DAY_MS;
+  const last30 = utcDayStart(now) - 29 * DAY_MS;
+  const prev30 = last30 - 30 * DAY_MS;
+  const nextDay = last30 + 30 * DAY_MS;
 
   const firstApp = appFilter(appId, 'e');
   const firstEnv = envFilter(env, 'e');
@@ -109,23 +110,24 @@ export function kpis(appId = null, env = 'production', mrrSeries = null) {
     WHERE first_ms >= ? ${toMs == null ? '' : 'AND first_ms < ?'}
   `).get(...firstApp.params, ...firstEnv.params, ...(toMs == null ? [fromMs] : [fromMs, toMs])).c;
 
-  const newSubs30 = countFirst(last30);
+  const newSubs30 = countFirst(last30, nextDay);
   const newSubsPrev = countFirst(prev30, last30);
 
   const churned30 = db.prepare(`
     SELECT COUNT(DISTINCT app_id || '|' || IFNULL(app_user_id, '')) AS c FROM events
-    WHERE type = 'EXPIRATION' AND event_timestamp_ms >= ? ${evWhere}
-  `).get(last30, ...evParamsTail).c;
+    WHERE type = 'EXPIRATION' AND event_timestamp_ms >= ? AND event_timestamp_ms < ? ${evWhere}
+  `).get(last30, nextDay, ...evParamsTail).c;
 
   const revenue30 = db.prepare(`
     SELECT COALESCE(SUM(price_usd),0) AS s FROM events
-    WHERE type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE') AND event_timestamp_ms >= ? ${evWhere}
-  `).get(last30, ...evParamsTail).s;
+    WHERE type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE')
+      AND event_timestamp_ms >= ? AND event_timestamp_ms < ? ${evWhere}
+  `).get(last30, nextDay, ...evParamsTail).s;
 
   const refunds30 = db.prepare(`
     SELECT COALESCE(SUM(ABS(price_usd)),0) AS s FROM events
-    WHERE type = 'REFUND' AND event_timestamp_ms >= ? ${evWhere}
-  `).get(last30, ...evParamsTail).s;
+    WHERE type = 'REFUND' AND event_timestamp_ms >= ? AND event_timestamp_ms < ? ${evWhere}
+  `).get(last30, nextDay, ...evParamsTail).s;
 
   const starting30 = activeSubs.length + churned30 - newSubs30;
   const churnRate = starting30 > 0 ? (churned30 / starting30) * 100 : 0;

@@ -360,22 +360,27 @@ async function renderOverview() {
   drawActiveTrend(s.mrr_history);
 }
 
+const SUB_STATUSES = [
+  ['all', 'All'],
+  ['active', 'Active'],
+  ['expired', 'Expired'],
+  ['billing_issue', 'Billing issue'],
+  ['paused', 'Paused'],
+  ['wont_renew', "Won't renew"],
+];
+
 async function renderSubscribers() {
   setTitle('Subscribers', 'All users and their subscription lifecycle');
   let offset = 0;
   const limit = 50;
+  const saved = localStorage.getItem('rp.sub.status');
+  let status = SUB_STATUSES.some(([id]) => id === saved) ? saved : 'all';
 
   $('#page').innerHTML = `
     <section class="card">
+      <div id="sub-filters" class="flex flex-wrap gap-2 mb-4"></div>
       <div class="flex flex-wrap gap-3 items-center mb-4">
         <input id="sub-q" type="search" placeholder="Search user id…" class="flex-1 min-w-64" />
-        <select id="sub-status">
-          <option value="all">All statuses</option>
-          <option value="active">Active</option>
-          <option value="paused">Paused</option>
-          <option value="expired">Expired</option>
-          <option value="billing_issue">Billing issue</option>
-        </select>
         <button id="sub-refresh" class="btn-ghost" type="button">Refresh</button>
       </div>
       <div id="sub-table"></div>
@@ -385,8 +390,21 @@ async function renderSubscribers() {
 
   const load = async () => {
     const q = $('#sub-q').value.trim();
-    const status = $('#sub-status').value;
     const data = await api(`/subscribers?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`);
+    const counts = data.counts || {};
+    $('#sub-filters').innerHTML = SUB_STATUSES.map(([id, label]) => `
+      <button type="button" class="btn-ghost range-btn ${status === id ? 'is-on' : ''}" data-sub-status="${id}">
+        ${label} <span class="text-ink-400">${fmtNum(counts[id] || 0)}</span>
+      </button>
+    `).join('');
+    $$('[data-sub-status]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        status = btn.dataset.subStatus;
+        localStorage.setItem('rp.sub.status', status);
+        offset = 0;
+        load();
+      });
+    });
     $('#sub-table').innerHTML = renderSubscribersTable(data);
     $('#sub-pager').innerHTML = pagerHtml('sub', { total: data.total, offset, limit });
     $('#sub-prev')?.addEventListener('click', () => { offset = Math.max(0, offset - limit); load(); });
@@ -394,7 +412,6 @@ async function renderSubscribers() {
   };
 
   $('#sub-q').addEventListener('input', debounce(() => { offset = 0; load(); }, 250));
-  $('#sub-status').addEventListener('change', () => { offset = 0; load(); });
   $('#sub-refresh').addEventListener('click', load);
   await load();
 

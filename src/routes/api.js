@@ -185,16 +185,17 @@ api.get('/new-subscribers', (req, res) => {
 api.get('/subscribers', (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit) || 50));
   const offset = Math.max(0, parseInt(req.query.offset) || 0);
-  const status = req.query.status;
+  const requested = String(req.query.status || 'all');
+  const status = ['active', 'expired', 'paused', 'billing_issue', 'wont_renew'].includes(requested) ? requested : 'all';
   const q = req.query.q;
   const product = req.query.product;
   const app = pickApp(req);
   const env = pickEnv(req);
+  const now = Date.now();
 
   const where = [];
-  const params = {};
+  const params = { now };
   if (app) { where.push('app_id = @app_id'); params.app_id = app.id; }
-  if (status && status !== 'all') { where.push('status = @status'); params.status = status; }
   if (product) { where.push('current_product_id = @product'); params.product = product; }
   if (q) { where.push('(app_user_id LIKE @q OR original_app_user_id LIKE @q)'); params.q = `%${q}%`; }
   if (env !== 'all') {
@@ -202,7 +203,27 @@ api.get('/subscribers', (req, res) => {
     params.env = env === 'sandbox' ? 'SANDBOX' : 'PRODUCTION';
   }
 
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const baseSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const counts = db.prepare(`
+    SELECT
+      COUNT(*) AS all_count,
+      SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
+      SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired,
+      SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
+      SUM(CASE WHEN status = 'billing_issue' THEN 1 ELSE 0 END) AS billing_issue,
+      SUM(CASE WHEN status = 'active' AND COALESCE(will_renew, 1) = 0 AND expiration_ms > @now THEN 1 ELSE 0 END) AS wont_renew
+    FROM subscribers
+    ${baseSql}
+  `).get(params);
+
+  let statusSql = '';
+  if (status === 'wont_renew') {
+    statusSql = `${where.length ? ' AND ' : 'WHERE '}status = 'active' AND COALESCE(will_renew, 1) = 0 AND expiration_ms > @now`;
+  } else if (status !== 'all') {
+    statusSql = `${where.length ? ' AND ' : 'WHERE '}status = @status`;
+    params.status = status;
+  }
+  const whereSql = `${baseSql}${statusSql}`;
   const total = db.prepare(`SELECT COUNT(*) AS c FROM subscribers ${whereSql}`).get(params).c;
   const rows = db.prepare(`
     SELECT * FROM subscribers
@@ -211,7 +232,19 @@ api.get('/subscribers', (req, res) => {
     LIMIT @limit OFFSET @offset
   `).all({ ...params, limit, offset });
 
-  res.json({ total, items: rows });
+  res.json({
+    total,
+    items: rows,
+    status,
+    counts: {
+      all: counts.all_count || 0,
+      active: counts.active || 0,
+      expired: counts.expired || 0,
+      paused: counts.paused || 0,
+      billing_issue: counts.billing_issue || 0,
+      wont_renew: counts.wont_renew || 0,
+    },
+  });
 });
 
 api.get('/subscribers/:id', (req, res) => {

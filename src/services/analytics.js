@@ -65,7 +65,7 @@ function monthlyNormalizedUsd(row) {
 }
 
 /** Güncel KPI'lar (opsiyonel app_id + env filtresiyle). */
-export function kpis(appId = null, env = 'production') {
+export function kpis(appId = null, env = 'production', mrrSeries = null) {
   const now = Date.now();
   const fSubsApp = appFilter(appId);
   const fSubsEnv = envFilter(env);
@@ -79,33 +79,42 @@ export function kpis(appId = null, env = 'production') {
 
   const activeSubs = db.prepare(`
     SELECT * FROM subscribers
-    WHERE status IN ('active','paused')
+    WHERE status IN ('active','paused','billing_issue')
       AND (expiration_ms IS NULL OR expiration_ms > ?)
       ${subsWhere}
   `).all(now, ...subsParamsTail);
 
   const payingActive = activeSubs.filter(s => s.period_type !== 'TRIAL' && (s.current_price_usd || 0) > 0);
 
-  const mrr = payingActive.reduce((sum, s) => sum + monthlyNormalizedUsd(s), 0);
+  const history = mrrSeries || mrrHistory(30, appId, env);
+  const mrr = history.length ? history[history.length - 1].mrr : 0;
+  const mrrPrev = history.length ? history[0].mrr : 0;
   const arr = mrr * 12;
   const trials = activeSubs.filter(s => s.period_type === 'TRIAL').length;
 
   const last30 = now - 30 * DAY_MS;
   const prev30 = now - 60 * DAY_MS;
 
-  const newSubs30 = db.prepare(`
-    SELECT COUNT(*) AS c FROM events
-    WHERE type = 'INITIAL_PURCHASE' AND event_timestamp_ms >= ? ${evWhere}
-  `).get(last30, ...evParamsTail).c;
+  const firstApp = appFilter(appId, 'e');
+  const firstEnv = envFilter(env, 'e');
+  const countFirst = (fromMs, toMs) => db.prepare(`
+    WITH firsts AS (
+      SELECT e.app_id AS app_id, e.app_user_id AS app_user_id, MIN(e.event_timestamp_ms) AS first_ms
+      FROM events e
+      WHERE e.type = 'INITIAL_PURCHASE' AND e.event_timestamp_ms > 0
+        ${firstApp.sql}${firstEnv.sql}
+      GROUP BY e.app_id, e.app_user_id
+    )
+    SELECT COUNT(*) AS c FROM firsts
+    WHERE first_ms >= ? ${toMs == null ? '' : 'AND first_ms < ?'}
+  `).get(...firstApp.params, ...firstEnv.params, ...(toMs == null ? [fromMs] : [fromMs, toMs])).c;
 
-  const newSubsPrev = db.prepare(`
-    SELECT COUNT(*) AS c FROM events
-    WHERE type = 'INITIAL_PURCHASE' AND event_timestamp_ms >= ? AND event_timestamp_ms < ? ${evWhere}
-  `).get(prev30, last30, ...evParamsTail).c;
+  const newSubs30 = countFirst(last30);
+  const newSubsPrev = countFirst(prev30, last30);
 
   const churned30 = db.prepare(`
-    SELECT COUNT(*) AS c FROM events
-    WHERE type IN ('EXPIRATION','BILLING_ISSUE') AND event_timestamp_ms >= ? ${evWhere}
+    SELECT COUNT(DISTINCT app_id || '|' || IFNULL(app_user_id, '')) AS c FROM events
+    WHERE type = 'EXPIRATION' AND event_timestamp_ms >= ? ${evWhere}
   `).get(last30, ...evParamsTail).c;
 
   const revenue30 = db.prepare(`
@@ -118,12 +127,8 @@ export function kpis(appId = null, env = 'production') {
     WHERE type = 'REFUND' AND event_timestamp_ms >= ? ${evWhere}
   `).get(last30, ...evParamsTail).s;
 
-  const activeStart30 = db.prepare(`
-    SELECT COUNT(*) AS c FROM subscribers
-    WHERE first_seen_ms < ? AND (expiration_ms IS NULL OR expiration_ms > ?) ${subsWhere}
-  `).get(last30, last30, ...subsParamsTail).c;
-
-  const churnRate = activeStart30 > 0 ? (churned30 / activeStart30) * 100 : 0;
+  const starting30 = activeSubs.length + churned30 - newSubs30;
+  const churnRate = starting30 > 0 ? (churned30 / starting30) * 100 : 0;
 
   const trialEver = db.prepare(`SELECT COUNT(*) AS c FROM subscribers WHERE ever_trial = 1 ${subsWhere}`).get(...subsParamsTail).c;
   const trialConverted = db.prepare(`SELECT COUNT(*) AS c FROM subscribers WHERE trial_converted = 1 ${subsWhere}`).get(...subsParamsTail).c;
@@ -143,6 +148,7 @@ export function kpis(appId = null, env = 'production') {
     app_id: appId || null,
     environment: normalizeEnv(env),
     mrr: Number(mrr.toFixed(2)),
+    mrr_delta_pct: mrrPrev ? Number((((mrr - mrrPrev) / mrrPrev) * 100).toFixed(1)) : null,
     arr: Number(arr.toFixed(2)),
     active_subscribers: activeSubs.length,
     paying_subscribers: payingActive.length,
@@ -190,6 +196,30 @@ export function daily(days = 30, appId = null, env = 'production') {
   `).all(start.getTime(), ...fA.params, ...fE.params);
 
   const map = new Map(revenueRows.map(r => [r.day, r]));
+  const firstApp = appFilter(appId, 'e');
+  const firstEnv = envFilter(env, 'e');
+  const firstRows = db.prepare(`
+    WITH firsts AS (
+      SELECT e.app_id AS app_id, e.app_user_id AS app_user_id, MIN(e.event_timestamp_ms) AS first_ms
+      FROM events e
+      WHERE e.type = 'INITIAL_PURCHASE' AND e.event_timestamp_ms > 0
+        ${firstApp.sql}${firstEnv.sql}
+      GROUP BY e.app_id, e.app_user_id
+    )
+    SELECT CAST(first_ms / 86400000 AS INTEGER) AS day, COUNT(*) AS c
+    FROM firsts
+    WHERE first_ms >= ?
+    GROUP BY day
+  `).all(...firstApp.params, ...firstEnv.params, start.getTime());
+  const firstByDay = new Map(firstRows.map((row) => [row.day, row.c]));
+  const churnRows = db.prepare(`
+    SELECT CAST(event_timestamp_ms / 86400000 AS INTEGER) AS day,
+           COUNT(DISTINCT app_id || '|' || IFNULL(app_user_id, '')) AS c
+    FROM events
+    WHERE type = 'EXPIRATION' AND event_timestamp_ms >= ? ${fA.sql}${fE.sql}
+    GROUP BY day
+  `).all(start.getTime(), ...fA.params, ...fE.params);
+  const churnByDay = new Map(churnRows.map((row) => [row.day, row.c]));
 
   for (let i = 0; i < days; i++) {
     const d = new Date(start.getTime() + i * DAY_MS);
@@ -206,9 +236,9 @@ export function daily(days = 30, appId = null, env = 'production') {
       sandbox_revenue: Number((row.sandbox_revenue || 0).toFixed(2)),
       sandbox_refunds: Number((row.sandbox_refunds || 0).toFixed(2)),
       sandbox_net_revenue: Number(((row.sandbox_revenue || 0) - (row.sandbox_refunds || 0)).toFixed(2)),
-      new_subs: row.new_subs || 0,
+      new_subs: firstByDay.get(dayKey) || 0,
       renewals: row.renewals || 0,
-      churned: row.churned || 0,
+      churned: churnByDay.get(dayKey) || 0,
       cancellations: row.cancellations || 0,
     });
   }
@@ -313,46 +343,53 @@ export function dailyByApp(days = 30, env = 'production') {
 }
 
 export function mrrHistory(days = 30, appId = null, env = 'production') {
-  const now = Date.now();
+  const span = Math.min(365, Math.max(1, days));
+  const tomorrow = utcDayStart(Date.now()) + DAY_MS;
+  const start = tomorrow - span * DAY_MS;
+  const snapsByUser = groupReplay(loadReplayEvents(tomorrow, appId, env))
+    .map((group) => paidSnapshots(group.events).snaps);
   const series = [];
-  const fA = appFilter(appId);
-  const fE = envFilter(env);
-
-  const getActive = db.prepare(`
-    SELECT period_type, current_price_usd FROM subscribers
-    WHERE first_seen_ms <= ? AND (expiration_ms IS NULL OR expiration_ms > ?)
-      AND status != 'expired' ${fA.sql}${fE.sql}
-  `);
-
-  for (let i = days - 1; i >= 0; i--) {
-    const d = new Date(now - i * DAY_MS);
-    d.setUTCHours(23, 59, 59, 999);
-    const endMs = d.getTime();
-    const rows = getActive.all(endMs, endMs, ...fA.params, ...fE.params);
-    const mrr = rows.reduce((sum, r) => sum + monthlyNormalizedUsd(r), 0);
-    series.push({ date: d.toISOString().slice(0, 10), mrr: Number(mrr.toFixed(2)), active: rows.length });
+  for (let i = 0; i < span; i += 1) {
+    const dayStart = start + i * DAY_MS;
+    const at = dayStart + DAY_MS - 1;
+    let mrr = 0;
+    let active = 0;
+    for (const snaps of snapsByUser) {
+      mrr += mrrFromSnaps(snaps, at);
+      if (entitledFromSnaps(snaps, at)) active += 1;
+    }
+    series.push({ date: isoDay(dayStart), mrr: money(mrr), active });
   }
   return series;
+}
+
+function entitledSql() {
+  return `status IN ('active','paused','billing_issue') AND (expiration_ms IS NULL OR expiration_ms > ?)`;
 }
 
 export function productBreakdown(appId = null, env = 'production') {
   const fA = appFilter(appId);
   const fE = envFilter(env);
-  return db.prepare(`
-    SELECT
-      current_product_id AS product_id,
-      COUNT(*) AS subscribers,
-      COALESCE(SUM(current_price_usd),0) AS gross_usd,
-      COALESCE(AVG(current_price_usd),0) AS avg_price_usd
+  const rows = db.prepare(`
+    SELECT current_product_id AS product_id, period_type, current_price_usd
     FROM subscribers
-    WHERE status IN ('active','paused') AND current_product_id IS NOT NULL ${fA.sql}${fE.sql}
-    GROUP BY current_product_id
-    ORDER BY subscribers DESC
-  `).all(...fA.params, ...fE.params).map(r => ({
-    ...r,
-    gross_usd: Number(r.gross_usd.toFixed(2)),
-    avg_price_usd: Number(r.avg_price_usd.toFixed(2)),
-  }));
+    WHERE ${entitledSql()} AND current_product_id IS NOT NULL ${fA.sql}${fE.sql}
+  `).all(Date.now(), ...fA.params, ...fE.params);
+  const byProduct = new Map();
+  for (const row of rows) {
+    const acc = byProduct.get(row.product_id) || { product_id: row.product_id, subscribers: 0, gross_usd: 0 };
+    acc.subscribers += 1;
+    acc.gross_usd += monthlyNormalizedUsd(row);
+    byProduct.set(row.product_id, acc);
+  }
+  return [...byProduct.values()]
+    .map((row) => ({
+      product_id: row.product_id,
+      subscribers: row.subscribers,
+      gross_usd: Number(row.gross_usd.toFixed(2)),
+      avg_price_usd: Number((row.gross_usd / row.subscribers).toFixed(2)),
+    }))
+    .sort((a, b) => b.subscribers - a.subscribers);
 }
 
 export function countryBreakdown(appId = null, env = 'production') {
@@ -364,11 +401,11 @@ export function countryBreakdown(appId = null, env = 'production') {
       COUNT(*) AS subscribers,
       COALESCE(SUM(ltv_usd),0) AS revenue_usd
     FROM subscribers
-    WHERE status IN ('active','paused') ${fA.sql}${fE.sql}
+    WHERE ${entitledSql()} ${fA.sql}${fE.sql}
     GROUP BY country
     ORDER BY subscribers DESC
     LIMIT 25
-  `).all(...fA.params, ...fE.params).map(r => ({ ...r, revenue_usd: Number(r.revenue_usd.toFixed(2)) }));
+  `).all(Date.now(), ...fA.params, ...fE.params).map(r => ({ ...r, revenue_usd: Number(r.revenue_usd.toFixed(2)) }));
 }
 
 export function churnReasons(days = 90, appId = null, env = 'production') {
@@ -380,7 +417,7 @@ export function churnReasons(days = 90, appId = null, env = 'production') {
       COALESCE(cancel_reason, expiration_reason, 'UNKNOWN') AS reason,
       COUNT(*) AS count
     FROM events
-    WHERE type IN ('CANCELLATION','EXPIRATION','BILLING_ISSUE')
+    WHERE type IN ('CANCELLATION','EXPIRATION')
       AND event_timestamp_ms >= ? ${fA.sql}${fE.sql}
     GROUP BY reason
     ORDER BY count DESC
@@ -406,10 +443,10 @@ export function storeBreakdown(appId = null, env = 'production') {
     SELECT COALESCE(store,'UNKNOWN') AS store, COUNT(*) AS subscribers,
            COALESCE(SUM(current_price_usd),0) AS gross_usd
     FROM subscribers
-    WHERE status IN ('active','paused') ${fA.sql}${fE.sql}
+    WHERE ${entitledSql()} ${fA.sql}${fE.sql}
     GROUP BY store
     ORDER BY subscribers DESC
-  `).all(...fA.params, ...fE.params).map(r => ({ ...r, gross_usd: Number(r.gross_usd.toFixed(2)) }));
+  `).all(Date.now(), ...fA.params, ...fE.params).map(r => ({ ...r, gross_usd: Number(r.gross_usd.toFixed(2)) }));
 }
 
 const REVENUE_TYPES = `('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE')`;
@@ -1059,16 +1096,29 @@ function paidSnapshots(events) {
   return { snaps, firstPaidTs, firstProduct };
 }
 
-function mrrFromSnaps(snaps, atMs) {
+function latestSnap(snaps, atMs) {
   let snap = null;
   for (const item of snaps) {
     if (item.ts > atMs) break;
     snap = item;
   }
+  return snap;
+}
+
+function mrrFromSnaps(snaps, atMs) {
+  const snap = latestSnap(snaps, atMs);
   if (!snap) return 0;
   if (snap.expiration && snap.expiration <= atMs) return 0;
   if (snap.status === 'paused' || snap.status === 'expired') return 0;
   return snap.mrr || 0;
+}
+
+function entitledFromSnaps(snaps, atMs) {
+  const snap = latestSnap(snaps, atMs);
+  if (!snap) return false;
+  if (snap.expiration && snap.expiration <= atMs) return false;
+  if (snap.status === 'expired') return false;
+  return snap.status === 'active' || snap.status === 'paused' || snap.status === 'billing_issue';
 }
 
 function markCohort(bucket, snaps, firstPaidTs, now) {

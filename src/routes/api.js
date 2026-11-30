@@ -204,24 +204,29 @@ api.get('/subscribers', (req, res) => {
   }
 
   const baseSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const openAccess = '(expiration_ms IS NULL OR expiration_ms > @now)';
   const counts = db.prepare(`
     SELECT
       COUNT(*) AS all_count,
-      SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active,
-      SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS expired,
-      SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
-      SUM(CASE WHEN status = 'billing_issue' THEN 1 ELSE 0 END) AS billing_issue,
-      SUM(CASE WHEN status = 'active' AND COALESCE(will_renew, 1) = 0 AND expiration_ms > @now THEN 1 ELSE 0 END) AS wont_renew
+      SUM(CASE WHEN status = 'active' AND COALESCE(will_renew, 1) = 1 AND ${openAccess} THEN 1 ELSE 0 END) AS active,
+      SUM(CASE WHEN status = 'expired' OR (expiration_ms IS NOT NULL AND expiration_ms <= @now) THEN 1 ELSE 0 END) AS expired,
+      SUM(CASE WHEN status = 'paused' AND ${openAccess} THEN 1 ELSE 0 END) AS paused,
+      SUM(CASE WHEN status = 'billing_issue' AND ${openAccess} THEN 1 ELSE 0 END) AS billing_issue,
+      SUM(CASE WHEN status = 'active' AND COALESCE(will_renew, 1) = 0 AND ${openAccess} THEN 1 ELSE 0 END) AS wont_renew
     FROM subscribers
     ${baseSql}
   `).get(params);
 
+  const statusPredicates = {
+    active: `status = 'active' AND COALESCE(will_renew, 1) = 1 AND ${openAccess}`,
+    expired: `(status = 'expired' OR (expiration_ms IS NOT NULL AND expiration_ms <= @now))`,
+    paused: `status = 'paused' AND ${openAccess}`,
+    billing_issue: `status = 'billing_issue' AND ${openAccess}`,
+    wont_renew: `status = 'active' AND COALESCE(will_renew, 1) = 0 AND ${openAccess}`,
+  };
   let statusSql = '';
-  if (status === 'wont_renew') {
-    statusSql = `${where.length ? ' AND ' : 'WHERE '}status = 'active' AND COALESCE(will_renew, 1) = 0 AND expiration_ms > @now`;
-  } else if (status !== 'all') {
-    statusSql = `${where.length ? ' AND ' : 'WHERE '}status = @status`;
-    params.status = status;
+  if (statusPredicates[status]) {
+    statusSql = `${where.length ? ' AND ' : 'WHERE '}${statusPredicates[status]}`;
   }
   const whereSql = `${baseSql}${statusSql}`;
   const total = db.prepare(`SELECT COUNT(*) AS c FROM subscribers ${whereSql}`).get(params).c;
@@ -552,12 +557,13 @@ api.post('/admin/reprice', (req, res) => {
 api.get('/summary', (req, res) => {
   const appId = pickApp(req)?.id || null;
   const env = pickEnv(req);
+  const mrrHistory = analytics.mrrHistory(30, appId, env);
   res.json({
     app_id: appId,
     environment: env,
-    kpis: analytics.kpis(appId, env),
+    kpis: analytics.kpis(appId, env, mrrHistory),
     daily: analytics.daily(30, appId, env),
-    mrr_history: analytics.mrrHistory(30, appId, env),
+    mrr_history: mrrHistory,
     products: analytics.productBreakdown(appId, env).slice(0, 10),
     countries: analytics.countryBreakdown(appId, env).slice(0, 10),
     churn_reasons: analytics.churnReasons(90, appId, env).slice(0, 10),

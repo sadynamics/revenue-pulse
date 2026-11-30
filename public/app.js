@@ -237,7 +237,7 @@ async function renderOverview() {
     ${isAllEnv  ? envBanner('all') : ''}
     <!-- KPI grid -->
     <section class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
-      ${kpiCard('MRR',              fmtMoney(k.mrr),      k.new_subs_growth_pct)}
+      ${kpiCard('MRR',              fmtMoney(k.mrr),      k.mrr_delta_pct, 'vs 30d')}
       ${kpiCard('ARR',              fmtMoney(k.arr, 0))}
       ${kpiCard('Active subs',      fmtNum(k.active_subscribers))}
       ${kpiCard('Trials',           fmtNum(k.trial_subscribers))}
@@ -378,7 +378,8 @@ async function renderSubscribers() {
 
   $('#page').innerHTML = `
     <section class="card">
-      <div id="sub-filters" class="flex flex-wrap gap-2 mb-4"></div>
+      <div id="sub-filters" class="flex flex-wrap gap-2"></div>
+      <p class="note mt-3 mb-4">Active still has access and will renew. Expired also includes subscriptions whose end date has already passed.</p>
       <div class="flex flex-wrap gap-3 items-center mb-4">
         <input id="sub-q" type="search" placeholder="Search user id…" class="flex-1 min-w-64" />
         <button id="sub-refresh" class="btn-ghost" type="button">Refresh</button>
@@ -433,7 +434,7 @@ function renderSubscribersTable({ total, items }) {
           <tr ${openUserAttr(s.app_user_id, s.app_id)}>
             <td class="font-mono text-xs">${escapeHtml(truncate(s.app_user_id, 24))}</td>
             ${showAppCol() ? `<td>${escapeHtml(appLabel(s.app_id))}</td>` : ''}
-            <td>${statusBadge(s.status)}${s.will_renew === 0 ? ' <span class="badge badge-warn">won\'t renew</span>' : ''}</td>
+            <td>${statusBadge(effectiveStatus(s))}${effectiveStatus(s) !== 'expired' && s.will_renew === 0 ? ' <span class="badge badge-warn">won\'t renew</span>' : ''}</td>
             <td>${escapeHtml(s.current_product_id || '—')}</td>
             <td>${escapeHtml(s.period_type || '—')}</td>
             <td>${escapeHtml(s.country_code || '—')}</td>
@@ -739,7 +740,7 @@ async function renderChurn() {
         { label: 'Cancellations', data: daily.map(d => d.cancellations), backgroundColor: '#fbbf24' },
       ]
     },
-    options: chartBaseOpts({ stacked: true })
+    options: chartBaseOpts()
   });
 }
 
@@ -761,7 +762,7 @@ async function renderProducts() {
     <section class="card">
       <h3 class="font-semibold mb-3">Product breakdown</h3>
       <table class="table">
-        <thead><tr><th>Product</th><th>Subscribers</th><th>Avg price</th><th class="text-right">Gross (monthly)</th></tr></thead>
+        <thead><tr><th>Product</th><th>Subscribers</th><th>Avg MRR</th><th class="text-right">MRR</th></tr></thead>
         <tbody>
           ${products.map(p => `
             <tr><td class="font-medium">${p.product_id}</td>
@@ -1743,9 +1744,9 @@ function drawActiveTrend(series) {
 // UI helpers
 // ============================================================
 
-function kpiCard(label, value, delta) {
+function kpiCard(label, value, delta, deltaLabel = 'vs prev') {
   const deltaHtml = delta != null
-    ? `<div class="kpi-delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)}% <span>vs prev</span></div>`
+    ? `<div class="kpi-delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)}% <span>${deltaLabel}</span></div>`
     : '';
   return `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div>${deltaHtml}</div>`;
 }
@@ -1777,6 +1778,11 @@ function envBanner(mode) {
       </div>`;
   }
   return '';
+}
+
+function effectiveStatus(s) {
+  if (s?.expiration_ms && s.expiration_ms <= Date.now()) return 'expired';
+  return s?.status || '—';
 }
 
 function statusBadge(status) {

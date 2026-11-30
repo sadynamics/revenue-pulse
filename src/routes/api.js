@@ -136,6 +136,24 @@ api.get('/revenue', (req, res) => {
   }));
 });
 
+api.get('/insights', (req, res) => {
+  const appId = pickApp(req)?.id || null;
+  const env = pickEnv(req);
+  const product = String(req.query.product || '').trim().slice(0, 160);
+  res.json({
+    mrr: analytics.mrrMovement({
+      preset: req.query.preset,
+      from: req.query.from,
+      to: req.query.to,
+      appId,
+      env,
+    }),
+    cash: analytics.expectedCash({ appId, env }),
+    recoverable: analytics.recoverable({ appId, env, limit: 200 }),
+    cohorts: analytics.cohortRetention({ appId, env, product: product || null }),
+  });
+});
+
 api.get('/mrr-history', (req, res) => {
   const days = Math.min(365, Math.max(1, parseInt(req.query.days) || 30));
   const app = pickApp(req);

@@ -449,6 +449,11 @@ function resolveRange({ preset, from, to }) {
     return { preset: 'custom', fromMs: start, toExclusive: end + DAY_MS };
   }
 
+  if (key === 'mtd') {
+    const d = new Date(todayStart);
+    return { preset: 'mtd', fromMs: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), toExclusive: tomorrow };
+  }
+
   if (key === 'ytd') {
     const year = new Date(todayStart).getUTCFullYear();
     return { preset: 'ytd', fromMs: Date.UTC(year, 0, 1), toExclusive: tomorrow };
@@ -668,6 +673,449 @@ export function revenueReport({ preset, from, to, appId = null, env = 'productio
     by_country: byCountry,
     by_product: byProduct,
     filters: { app_id: appId || null, country: country || null, env: normalizeEnv(env) },
+  };
+}
+
+const PAYING_TYPES = new Set([
+  'INITIAL_PURCHASE', 'RENEWAL', 'PRODUCT_CHANGE', 'UNCANCELLATION',
+  'NON_RENEWING_PURCHASE', 'SUBSCRIPTION_EXTENDED', 'TEMPORARY_ENTITLEMENT_GRANT',
+]);
+const PRICE_RESET_TYPES = new Set(['INITIAL_PURCHASE', 'NON_RENEWING_PURCHASE']);
+const RENEWAL_GRACE_MS = 48 * 60 * 60 * 1000;
+const COHORT_HORIZONS = [0, 1, 2, 3, 4, 5, 6];
+
+function mrrOf(price, period) {
+  return monthlyNormalizedUsd({ current_price_usd: Number(price) || 0, period_type: period });
+}
+
+function blankReplay() {
+  return { mrr: 0, expiration: null, everPaid: false, status: 'none', product: null, ts: null };
+}
+
+function foldEvent(state, ev) {
+  const type = ev.type;
+  if (PAYING_TYPES.has(type)) {
+    const priced = Number(ev.price_usd) > 0;
+    if (priced || PRICE_RESET_TYPES.has(type)) state.mrr = mrrOf(ev.price_usd, ev.period_type);
+    if (ev.expiration_at_ms) state.expiration = ev.expiration_at_ms;
+    if (ev.product_id) state.product = ev.product_id;
+    if (state.mrr > 0) state.everPaid = true;
+    state.status = 'active';
+  } else if (type === 'EXPIRATION') {
+    state.mrr = 0;
+    state.status = 'expired';
+    if (ev.expiration_at_ms) state.expiration = ev.expiration_at_ms;
+  } else if (type === 'SUBSCRIPTION_PAUSED') {
+    state.mrr = 0;
+    state.status = 'paused';
+  } else if (type === 'BILLING_ISSUE') {
+    state.status = 'billing_issue';
+  }
+  state.ts = ev.event_timestamp_ms;
+  return state;
+}
+
+function mrrNow(state, atMs) {
+  if (!state || state.ts == null) return 0;
+  if (state.expiration && state.expiration <= atMs) return 0;
+  if (state.status === 'paused' || state.status === 'expired') return 0;
+  return state.mrr || 0;
+}
+
+function loadReplayEvents(toExclusive, appId, env) {
+  const fA = appFilter(appId);
+  const fE = envFilter(env);
+  return db.prepare(`
+    SELECT app_id, app_user_id, type, period_type, price_usd,
+           event_timestamp_ms, expiration_at_ms, product_id
+    FROM events
+    WHERE event_timestamp_ms > 0 AND event_timestamp_ms < ?
+      ${fA.sql}${fE.sql}
+    ORDER BY app_id, app_user_id, event_timestamp_ms, id
+  `).all(toExclusive, ...fA.params, ...fE.params);
+}
+
+function groupReplay(rows) {
+  const groups = [];
+  let cur = null;
+  for (const ev of rows) {
+    const key = `${ev.app_id || ''}\0${ev.app_user_id || ''}`;
+    if (!cur || cur.key !== key) {
+      cur = { key, appId: ev.app_id || '', userId: ev.app_user_id || '', events: [] };
+      groups.push(cur);
+    }
+    cur.events.push(ev);
+  }
+  return groups;
+}
+
+function appNameMap() {
+  return new Map(db.prepare(`SELECT id, name FROM apps`).all().map((a) => [a.id, a.name]));
+}
+
+function emptyMove() {
+  return {
+    opening: 0, closing: 0, new: 0, reactivation: 0, expansion: 0, contraction: 0, churn: 0,
+    counts: { new: 0, reactivation: 0, expansion: 0, contraction: 0, churn: 0 },
+  };
+}
+
+function presentMove(raw) {
+  const out = {
+    opening: money(raw.opening),
+    closing: money(raw.closing),
+    new: money(raw.new),
+    reactivation: money(raw.reactivation),
+    expansion: money(raw.expansion),
+    contraction: money(raw.contraction),
+    churn: money(raw.churn),
+    counts: raw.counts,
+  };
+  const summed = money(out.opening + out.new + out.reactivation + out.expansion - out.contraction - out.churn);
+  const drift = money(out.closing - summed);
+  if (drift > 0) out.expansion = money(out.expansion + drift);
+  else if (drift < 0) out.contraction = money(out.contraction - drift);
+  out.net = money(out.closing - out.opening);
+  return out;
+}
+
+function movementPoints(events, fromMs, toExclusive) {
+  const state = blankReplay();
+  let index = 0;
+  while (index < events.length && events[index].event_timestamp_ms < fromMs) {
+    foldEvent(state, events[index]);
+    index += 1;
+  }
+  const everAtStart = !!state.everPaid;
+  const points = [{ atMs: fromMs, mrr: mrrNow(state, fromMs) }];
+  const push = (atMs, mrr) => {
+    if (points[points.length - 1].mrr !== mrr) points.push({ atMs, mrr });
+  };
+  for (; index < events.length; index += 1) {
+    const ev = events[index];
+    if (ev.event_timestamp_ms >= toExclusive) break;
+    const lastAt = points[points.length - 1].atMs;
+    const expiredBeforeEvent = state.expiration
+      && state.expiration > lastAt
+      && state.expiration <= ev.event_timestamp_ms;
+    const seamlessRenewal = expiredBeforeEvent
+      && PAYING_TYPES.has(ev.type)
+      && ev.event_timestamp_ms - state.expiration <= RENEWAL_GRACE_MS;
+    if (expiredBeforeEvent && !seamlessRenewal) push(state.expiration, 0);
+    foldEvent(state, ev);
+    push(ev.event_timestamp_ms, mrrNow(state, ev.event_timestamp_ms));
+  }
+  const lastAt = points[points.length - 1].atMs;
+  if (state.expiration && state.expiration > lastAt && state.expiration < toExclusive && points[points.length - 1].mrr !== 0) {
+    push(state.expiration, 0);
+  }
+  return { points, everAtStart };
+}
+
+function addMovement(bucket, points, everAtStart) {
+  let ever = everAtStart || points[0].mrr > 0;
+  bucket.opening += points[0].mrr;
+  bucket.closing += points[points.length - 1].mrr;
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = points[i - 1].mrr;
+    const next = points[i].mrr;
+    if (prev === 0 && next > 0) {
+      if (ever) {
+        bucket.reactivation += next;
+        bucket.counts.reactivation += 1;
+      } else {
+        bucket.new += next;
+        bucket.counts.new += 1;
+      }
+      ever = true;
+    } else if (prev > 0 && next === 0) {
+      bucket.churn += prev;
+      bucket.counts.churn += 1;
+    } else if (next > prev) {
+      bucket.expansion += next - prev;
+      bucket.counts.expansion += 1;
+    } else if (next < prev) {
+      bucket.contraction += prev - next;
+      bucket.counts.contraction += 1;
+    }
+  }
+}
+
+/**
+ * MRR bridge reconstructed by replaying events. Cancellation does not remove
+ * MRR; expiration does. Trials and lifetime purchases contribute 0.
+ */
+export function mrrMovement({ preset, from, to, appId = null, env = 'production' } = {}) {
+  const range = resolveRange({ preset, from, to });
+  const groups = groupReplay(loadReplayEvents(range.toExclusive, appId, env));
+  const total = emptyMove();
+  const byApp = new Map();
+  for (const group of groups) {
+    const { points, everAtStart } = movementPoints(group.events, range.fromMs, range.toExclusive);
+    if (points[0].mrr === 0 && points[points.length - 1].mrr === 0 && points.length === 1) continue;
+    addMovement(total, points, everAtStart);
+    if (!byApp.has(group.appId)) byApp.set(group.appId, emptyMove());
+    addMovement(byApp.get(group.appId), points, everAtStart);
+  }
+  const names = appNameMap();
+  const apps = [...byApp.entries()]
+    .map(([id, raw]) => ({ app_id: id, name: names.get(id) || id || 'Unknown', ...presentMove(raw) }))
+    .sort((a, b) => b.closing - a.closing || b.opening - a.opening);
+  return {
+    preset: range.preset,
+    range: {
+      from: isoDay(range.fromMs),
+      to: isoDay(range.toExclusive - DAY_MS),
+      days: Math.round((range.toExclusive - range.fromMs) / DAY_MS),
+    },
+    ...presentMove(total),
+    by_app: apps,
+    basis: 'Replayed from events. Cancellation keeps MRR until expiration. Trials and lifetime purchases are not MRR.',
+  };
+}
+
+function summarizeCash(rows, names, now, horizonMs) {
+  const until = now + horizonMs;
+  const subset = rows.filter((row) => row.expiration_ms <= until);
+  const byApp = new Map();
+  let amount = 0;
+  for (const row of subset) {
+    const price = Number(row.price) || 0;
+    amount += price;
+    const acc = byApp.get(row.app_id) || { amount: 0, count: 0 };
+    acc.amount += price;
+    acc.count += 1;
+    byApp.set(row.app_id, acc);
+  }
+  return {
+    amount: money(amount),
+    count: subset.length,
+    by_app: [...byApp.entries()]
+      .map(([id, acc]) => ({
+        app_id: id,
+        name: names.get(id) || id || 'Unknown',
+        amount: money(acc.amount),
+        count: acc.count,
+      }))
+      .sort((a, b) => b.amount - a.amount),
+  };
+}
+
+/** Next charge amount for subscribers set to renew, not monthly-normalized MRR. */
+export function expectedCash({ appId = null, env = 'production' } = {}) {
+  const now = Date.now();
+  const until = now + 30 * DAY_MS;
+  const fA = appFilter(appId);
+  const fE = envFilter(env);
+  const rows = db.prepare(`
+    SELECT app_id, current_price_usd AS price, expiration_ms
+    FROM subscribers
+    WHERE will_renew = 1
+      AND status = 'active'
+      AND expiration_ms > ?
+      AND expiration_ms <= ?
+      AND COALESCE(current_price_usd, 0) > 0
+      AND COALESCE(period_type, '') NOT IN ('TRIAL', 'INTRO', 'LIFETIME')
+      ${fA.sql}${fE.sql}
+  `).all(now, until, ...fA.params, ...fE.params);
+  const names = appNameMap();
+  const today = utcDayStart(now);
+  const byDay = new Map();
+  for (let i = 0; i < 30; i += 1) {
+    const start = today + i * DAY_MS;
+    byDay.set(isoDay(start), { date: isoDay(start), amount: 0, count: 0 });
+  }
+  for (const row of rows) {
+    const key = isoDay(row.expiration_ms);
+    const bucket = byDay.get(key);
+    if (!bucket) continue;
+    bucket.amount += Number(row.price) || 0;
+    bucket.count += 1;
+  }
+  return {
+    days_7: summarizeCash(rows, names, now, 7 * DAY_MS),
+    days_30: summarizeCash(rows, names, now, 30 * DAY_MS),
+    by_day: [...byDay.values()].map((day) => ({ ...day, amount: money(day.amount) })),
+  };
+}
+
+function recoverableReason(row) {
+  if (row.status === 'billing_issue') return 'billing_issue';
+  if (row.status === 'paused') return 'paused';
+  return 'cancelled';
+}
+
+/** Billing issues, pauses, and cancellations that have not expired yet. */
+export function recoverable({ appId = null, env = 'production', limit = 200 } = {}) {
+  const now = Date.now();
+  const fA = appFilter(appId);
+  const fE = envFilter(env);
+  const cap = Math.min(500, Math.max(1, limit));
+  const rows = db.prepare(`
+    SELECT app_id, app_user_id, status, will_renew, current_product_id, period_type,
+           current_price_usd, expiration_ms, country_code, last_event_ms
+    FROM subscribers
+    WHERE (
+      status IN ('billing_issue', 'paused')
+      OR (status = 'active' AND COALESCE(will_renew, 1) = 0 AND expiration_ms > ?)
+    )
+    ${fA.sql}${fE.sql}
+  `).all(now, ...fA.params, ...fE.params);
+  let price = 0;
+  let mrr = 0;
+  const mapped = rows.map((row) => {
+    const rowPrice = Number(row.current_price_usd) || 0;
+    const rowMrr = monthlyNormalizedUsd(row);
+    price += rowPrice;
+    mrr += rowMrr;
+    const days = row.expiration_ms == null ? null : Math.ceil((row.expiration_ms - now) / DAY_MS);
+    return {
+      app_id: row.app_id,
+      app_user_id: row.app_user_id,
+      status: row.status,
+      reason: recoverableReason(row),
+      product_id: row.current_product_id,
+      period_type: row.period_type,
+      country: row.country_code || '',
+      price: money(rowPrice),
+      mrr: money(rowMrr),
+      expiration_ms: row.expiration_ms,
+      days_left: days,
+      last_event_ms: row.last_event_ms,
+    };
+  });
+  mapped.sort((a, b) => {
+    const ae = a.expiration_ms == null ? Number.MAX_SAFE_INTEGER : a.expiration_ms;
+    const be = b.expiration_ms == null ? Number.MAX_SAFE_INTEGER : b.expiration_ms;
+    return ae - be;
+  });
+  const names = appNameMap();
+  return {
+    total: mapped.length,
+    price_at_risk: money(price),
+    mrr_at_risk: money(mrr),
+    rows: mapped.slice(0, cap).map((row) => ({ ...row, app_name: names.get(row.app_id) || row.app_id || 'Unknown' })),
+  };
+}
+
+function monthKey(ms) {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function monthStartFromKey(key) {
+  const [year, month] = key.split('-').map(Number);
+  return Date.UTC(year, month - 1, 1);
+}
+
+function addMonthsUTC(ms, count) {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + count, 1);
+}
+
+function emptyCohort(month) {
+  return {
+    month,
+    size: 0,
+    retained: COHORT_HORIZONS.map(() => 0),
+    reached: COHORT_HORIZONS.map(() => 0),
+  };
+}
+
+function paidSnapshots(events) {
+  const state = blankReplay();
+  const snaps = [];
+  let firstPaidTs = null;
+  let firstProduct = null;
+  for (const ev of events) {
+    foldEvent(state, ev);
+    const mrr = mrrNow(state, ev.event_timestamp_ms);
+    snaps.push({ ts: ev.event_timestamp_ms, mrr, expiration: state.expiration, status: state.status });
+    if (firstPaidTs == null && mrr > 0) {
+      firstPaidTs = ev.event_timestamp_ms;
+      firstProduct = state.product || null;
+    }
+  }
+  return { snaps, firstPaidTs, firstProduct };
+}
+
+function mrrFromSnaps(snaps, atMs) {
+  let snap = null;
+  for (const item of snaps) {
+    if (item.ts > atMs) break;
+    snap = item;
+  }
+  if (!snap) return 0;
+  if (snap.expiration && snap.expiration <= atMs) return 0;
+  if (snap.status === 'paused' || snap.status === 'expired') return 0;
+  return snap.mrr || 0;
+}
+
+function markCohort(bucket, snaps, firstPaidTs, now) {
+  const start = monthStartFromKey(monthKey(firstPaidTs));
+  bucket.size += 1;
+  bucket.retained[0] += 1;
+  bucket.reached[0] += 1;
+  for (let k = 1; k < COHORT_HORIZONS.length; k += 1) {
+    const checkpoint = addMonthsUTC(start, k);
+    if (checkpoint > now) continue;
+    bucket.reached[k] += 1;
+    if (mrrFromSnaps(snaps, checkpoint) > 0) bucket.retained[k] += 1;
+  }
+}
+
+function presentCohorts(map) {
+  return [...map.values()]
+    .filter((row) => row.size > 0)
+    .sort((a, b) => a.month.localeCompare(b.month))
+    .slice(-12)
+    .map((row) => ({
+      month: row.month,
+      size: row.size,
+      retained: row.retained,
+      rates: row.reached.map((reached, i) => (reached ? Math.round((row.retained[i] / reached) * 1000) / 10 : null)),
+    }));
+}
+
+/** Share of each first-paid month still paying at later month boundaries. */
+export function cohortRetention({ appId = null, env = 'production', product = null } = {}) {
+  const now = Date.now();
+  const tomorrow = utcDayStart(now) + DAY_MS;
+  const groups = groupReplay(loadReplayEvents(tomorrow, appId, env));
+  const overall = new Map();
+  const perApp = new Map();
+  const productCounts = new Map();
+  const selected = product ? String(product) : '';
+  for (const group of groups) {
+    const { snaps, firstPaidTs, firstProduct } = paidSnapshots(group.events);
+    if (firstPaidTs == null) continue;
+    const productId = firstProduct || 'unknown';
+    productCounts.set(productId, (productCounts.get(productId) || 0) + 1);
+    if (selected && productId !== selected) continue;
+    const month = monthKey(firstPaidTs);
+    if (!overall.has(month)) overall.set(month, emptyCohort(month));
+    markCohort(overall.get(month), snaps, firstPaidTs, now);
+    if (!perApp.has(group.appId)) perApp.set(group.appId, new Map());
+    const appMap = perApp.get(group.appId);
+    if (!appMap.has(month)) appMap.set(month, emptyCohort(month));
+    markCohort(appMap.get(month), snaps, firstPaidTs, now);
+  }
+  const names = appNameMap();
+  const products = [...productCounts.entries()]
+    .map(([product_id, size]) => ({ product_id, size }))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 40);
+  const byApp = [...perApp.entries()]
+    .map(([id, map]) => ({ app_id: id, name: names.get(id) || id || 'Unknown', cohorts: presentCohorts(map) }))
+    .filter((row) => row.cohorts.length)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    horizons: COHORT_HORIZONS,
+    product: selected || null,
+    products,
+    cohorts: presentCohorts(overall),
+    by_app: byApp,
+    basis: 'Cohort month is the first paid event. Month N is still paying on the 1st of that later month. Trials do not start a cohort.',
   };
 }
 

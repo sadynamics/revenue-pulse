@@ -627,6 +627,22 @@ async function renderProducts() {
   });
 }
 
+function downloadCsv(filename, headers, rows) {
+  const esc = (value) => {
+    const s = value == null ? '' : String(value);
+    return /[",\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+  };
+  const body = [headers.join(','), ...rows.map((row) => row.map(esc).join(','))].join('\n');
+  const blob = new Blob([body], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(a.href);
+}
+
 function setRevenueQuery(next) {
   const q = new URLSearchParams();
   q.set('preset', next.preset || '30d');
@@ -708,14 +724,20 @@ async function renderRevenue() {
     <section class="card">
       <div class="flex items-center justify-between mb-3 gap-3 flex-wrap">
         <h3 class="font-semibold">Net revenue</h3>
-        <span class="text-xs text-ink-400">${data.bucket === 'day' ? 'Daily' : data.bucket === 'week' ? 'Weekly' : 'Monthly'}</span>
+        <div class="flex items-center gap-2">
+          <span class="text-xs text-ink-400">${data.bucket === 'day' ? 'Daily' : data.bucket === 'week' ? 'Weekly' : 'Monthly'}</span>
+          <button type="button" class="btn-ghost" id="csv-series">CSV</button>
+        </div>
       </div>
       <div class="h-72"><canvas id="revSeries"></canvas></div>
     </section>
 
     <section class="grid grid-cols-1 xl:grid-cols-2 gap-6">
       <div class="card">
-        <h3 class="font-semibold mb-1">By application</h3>
+        <div class="flex items-center justify-between gap-3 mb-1">
+          <h3 class="font-semibold">By application</h3>
+          <button type="button" class="btn-ghost" id="csv-apps">CSV</button>
+        </div>
         <div class="text-xs text-ink-400 mb-3">Click a row to filter the dashboard to that app.</div>
         <div class="h-64 mb-4"><canvas id="revApps"></canvas></div>
         <table class="table" id="rev-apps">
@@ -732,7 +754,10 @@ async function renderRevenue() {
         </table>
       </div>
       <div class="card">
-        <h3 class="font-semibold mb-1">By country</h3>
+        <div class="flex items-center justify-between gap-3 mb-1">
+          <h3 class="font-semibold">By country</h3>
+          <button type="button" class="btn-ghost" id="csv-countries">CSV</button>
+        </div>
         <div class="text-xs text-ink-400 mb-3">Click a country to focus this range. Click it again to clear.</div>
         <div class="h-64 mb-4"><canvas id="revCountries"></canvas></div>
         <table class="table" id="rev-countries">
@@ -751,7 +776,10 @@ async function renderRevenue() {
     </section>
 
     <section class="card">
-      <h3 class="font-semibold mb-3">By product</h3>
+      <div class="flex items-center justify-between gap-3 mb-3">
+        <h3 class="font-semibold">By product</h3>
+        <button type="button" class="btn-ghost" id="csv-products">CSV</button>
+      </div>
       <table class="table">
         <thead><tr><th>Product</th><th class="text-right">Charges</th><th class="text-right">Gross</th><th class="text-right">Refunds</th><th class="text-right">Net</th><th class="text-right">Share</th></tr></thead>
         <tbody>
@@ -786,6 +814,27 @@ async function renderRevenue() {
     const next = row.dataset.revCountry === country ? '' : row.dataset.revCountry;
     setRevenueQuery({ ...queryState, country: next });
   });
+  const stamp = `${data.range.from}-${data.range.to}`;
+  $('#csv-series')?.addEventListener('click', () => downloadCsv(
+    `revenue-series-${stamp}.csv`,
+    ['date', 'gross', 'refunds', 'net'],
+    data.series.map((s) => [s.date, s.revenue, s.refunds, s.net]),
+  ));
+  $('#csv-apps')?.addEventListener('click', () => downloadCsv(
+    `revenue-apps-${stamp}.csv`,
+    ['app', 'charges', 'gross', 'refunds', 'net', 'share_pct'],
+    data.by_app.map((a) => [a.name, a.transactions, a.revenue, a.refunds, a.net, a.share_pct]),
+  ));
+  $('#csv-countries')?.addEventListener('click', () => downloadCsv(
+    `revenue-countries-${stamp}.csv`,
+    ['country', 'charges', 'gross', 'refunds', 'net', 'share_pct'],
+    data.by_country.map((c) => [c.country, c.transactions, c.revenue, c.refunds, c.net, c.share_pct]),
+  ));
+  $('#csv-products')?.addEventListener('click', () => downloadCsv(
+    `revenue-products-${stamp}.csv`,
+    ['product', 'charges', 'gross', 'refunds', 'net', 'share_pct'],
+    data.by_product.map((p) => [p.product_id, p.transactions, p.revenue, p.refunds, p.net, p.share_pct]),
+  ));
   $('#rev-apps')?.addEventListener('click', (e) => {
     const row = e.target.closest('[data-rev-app]');
     const sel = $('#app-select');
@@ -1820,6 +1869,299 @@ function showToast(n) {
   setTimeout(() => el.remove(), 5000);
 }
 
+function setInsightsQuery(next) {
+  const q = new URLSearchParams();
+  q.set('preset', next.preset || '30d');
+  if (next.product) q.set('product', next.product);
+  const hash = `#insights?${q}`;
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+function bridgeBlock(m) {
+  const line = (label, amount, cls, count) => `
+    <div class="bridge-row ${cls}">
+      <span>${label}${count ? ` <span class="text-ink-400">${fmtNum(count)}</span>` : ''}</span>
+      <strong>${amount}</strong>
+    </div>`;
+  return `
+    <div class="bridge">
+      ${line('Opening MRR', fmtMoney(m.opening), '')}
+      ${line('New', `+${fmtMoney(m.new)}`, 'is-plus', m.counts.new)}
+      ${line('Reactivation', `+${fmtMoney(m.reactivation)}`, 'is-plus', m.counts.reactivation)}
+      ${line('Expansion', `+${fmtMoney(m.expansion)}`, 'is-plus', m.counts.expansion)}
+      ${line('Contraction', `−${fmtMoney(m.contraction)}`, 'is-minus', m.counts.contraction)}
+      ${line('Churn', `−${fmtMoney(m.churn)}`, 'is-minus', m.counts.churn)}
+      ${line('Closing MRR', fmtMoney(m.closing), 'is-total')}
+    </div>`;
+}
+
+function cohortTable(cohorts) {
+  if (!cohorts?.length) return emptyState('No paid cohorts in this view');
+  const labels = ['M0', 'M1', 'M2', 'M3', 'M4', 'M5', 'M6'];
+  return `
+    <div class="overflow-x-auto">
+      <table class="table">
+        <thead><tr><th>Cohort</th><th class="text-right">Size</th>${labels.map((l) => `<th class="text-right">${l}</th>`).join('')}</tr></thead>
+        <tbody>
+          ${cohorts.map((c) => `<tr>
+            <td class="font-medium">${escapeHtml(c.month)}</td>
+            <td class="text-right">${fmtNum(c.size)}</td>
+            ${c.rates.map((rate) => {
+              if (rate == null) return '<td class="text-right text-ink-500">—</td>';
+              const alpha = (0.08 + (Number(rate) / 100) * 0.45).toFixed(3);
+              return `<td><div class="cohort-cell" style="background:rgba(52,211,153,${alpha})">${fmtPct(rate, 0)}</div></td>`;
+            }).join('')}
+          </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+const REASON_META = {
+  billing_issue: ['Billing issue', 'badge-bad'],
+  paused: ['Paused', 'badge-warn'],
+  cancelled: ['Cancelled, still active', 'badge-warn'],
+};
+
+async function renderInsights() {
+  const q = new URLSearchParams((location.hash.split('?')[1]) || '');
+  const preset = q.get('preset') || localStorage.getItem('rp.ins.preset') || '30d';
+  const product = q.get('product') || '';
+  localStorage.setItem('rp.ins.preset', preset);
+  const params = new URLSearchParams({ preset });
+  if (product) params.set('product', product);
+  const data = await api(`/insights?${params}`);
+  const m = data.mrr;
+  const cash = data.cash;
+  const queue = data.recoverable;
+  const cohorts = data.cohorts;
+  const presets = [['30d', '30 days'], ['90d', '90 days'], ['mtd', 'Month to date'], ['ytd', 'Year to date']];
+  const delta = m.opening ? ((m.closing - m.opening) / m.opening) * 100 : null;
+  const queueCols = 8 + (showAppCol() ? 1 : 0);
+  setTitle('Insights', `${m.range.from} → ${m.range.to} · MRR movement, expected cash, recoverable subscribers, cohorts`);
+
+  const m1Rows = (cohorts.by_app || []).map((app) => {
+    const row = [...app.cohorts].reverse().find((c) => c.rates[1] != null);
+    return row ? { name: app.name, month: row.month, size: row.size, rate: row.rates[1] } : null;
+  }).filter(Boolean);
+
+  $('#page').innerHTML = `
+    <section class="card">
+      <div class="flex flex-wrap items-center gap-2">
+        ${presets.map(([id, label]) => `
+          <button type="button" class="btn-ghost range-btn ${m.preset === id ? 'is-on' : ''}" data-ins-preset="${id}">${label}</button>
+        `).join('')}
+      </div>
+      <p class="note mt-3">${escapeHtml(m.basis)}</p>
+    </section>
+
+    <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      ${kpiCard('Opening MRR', fmtMoney(m.opening))}
+      ${kpiCard('New + reactivation', fmtMoney(m.new + m.reactivation))}
+      ${kpiCard('Churned MRR', fmtMoney(m.churn))}
+      ${kpiCard('Closing MRR', fmtMoney(m.closing), delta)}
+    </section>
+
+    <section class="grid grid-cols-1 xl:grid-cols-2 gap-6">
+      <div class="card">
+        <div class="flex items-center justify-between gap-3 mb-3">
+          <h3 class="font-semibold">MRR bridge</h3>
+          <button type="button" class="btn-ghost" id="csv-mrr">CSV</button>
+        </div>
+        ${bridgeBlock(m)}
+      </div>
+      <div class="card">
+        <h3 class="font-semibold mb-3">Movement</h3>
+        <div class="h-72"><canvas id="mrrParts"></canvas></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 class="font-semibold mb-3">MRR bridge by app</h3>
+      <div class="overflow-x-auto">
+        <table class="table">
+          <thead><tr>
+            <th>App</th><th class="text-right">Opening</th><th class="text-right">New</th><th class="text-right">Reactivation</th>
+            <th class="text-right">Expansion</th><th class="text-right">Contraction</th><th class="text-right">Churn</th><th class="text-right">Closing</th>
+          </tr></thead>
+          <tbody>
+            ${m.by_app.map((a) => `<tr>
+              <td class="font-medium">${escapeHtml(a.name)}</td>
+              <td class="text-right">${fmtMoney(a.opening)}</td>
+              <td class="text-right">${fmtMoney(a.new)}</td>
+              <td class="text-right">${fmtMoney(a.reactivation)}</td>
+              <td class="text-right">${fmtMoney(a.expansion)}</td>
+              <td class="text-right">${fmtMoney(a.contraction)}</td>
+              <td class="text-right">${fmtMoney(a.churn)}</td>
+              <td class="text-right font-semibold">${fmtMoney(a.closing)}</td>
+            </tr>`).join('') || `<tr><td colspan="8">${emptyState('No MRR in this range')}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      ${kpiCard('Cash, next 7 days', fmtMoney(cash.days_7.amount))}
+      ${kpiCard('Renewals, 7 days', fmtNum(cash.days_7.count))}
+      ${kpiCard('Cash, next 30 days', fmtMoney(cash.days_30.amount))}
+      ${kpiCard('Renewals, 30 days', fmtNum(cash.days_30.count))}
+    </section>
+
+    <section class="grid grid-cols-1 xl:grid-cols-2 gap-6">
+      <div class="card">
+        <div class="flex items-center justify-between gap-3 mb-3">
+          <h3 class="font-semibold">Expected charges</h3>
+          <button type="button" class="btn-ghost" id="csv-cash">CSV</button>
+        </div>
+        <p class="note mb-3">Sum of the next renewal price for active subscribers with auto-renew on. This is cash, not MRR.</p>
+        <div class="h-64"><canvas id="cashDays"></canvas></div>
+      </div>
+      <div class="card">
+        <h3 class="font-semibold mb-3">Next 30 days by app</h3>
+        <table class="table">
+          <thead><tr><th>App</th><th class="text-right">Renewals</th><th class="text-right">Amount</th></tr></thead>
+          <tbody>
+            ${cash.days_30.by_app.map((a) => `<tr>
+              <td class="font-medium">${escapeHtml(a.name)}</td>
+              <td class="text-right">${fmtNum(a.count)}</td>
+              <td class="text-right font-semibold">${fmtMoney(a.amount)}</td>
+            </tr>`).join('') || `<tr><td colspan="3">${emptyState('No renewals in the next 30 days')}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="grid grid-cols-2 md:grid-cols-3 gap-4">
+      ${kpiCard('Recoverable', fmtNum(queue.total))}
+      ${kpiCard('Price at risk', fmtMoney(queue.price_at_risk))}
+      ${kpiCard('MRR at risk', fmtMoney(queue.mrr_at_risk))}
+    </section>
+
+    <section class="card">
+      <div class="flex items-center justify-between gap-3 mb-3">
+        <h3 class="font-semibold">Recoverable subscribers</h3>
+        <button type="button" class="btn-ghost" id="csv-queue">CSV</button>
+      </div>
+      <p class="note mb-3">Billing issues, paused subscriptions, and cancellations that still have access. Expired subscribers stay on the Churn page.</p>
+      <div class="overflow-x-auto">
+        <table class="table">
+          <thead><tr>
+            <th>Subscriber</th>${showAppCol() ? '<th>App</th>' : ''}<th>Reason</th><th>Product</th><th>Country</th>
+            <th class="text-right">Price</th><th class="text-right">MRR</th><th class="text-right">Access</th><th>Last event</th>
+          </tr></thead>
+          <tbody>
+            ${queue.rows.map((r) => {
+              const meta = REASON_META[r.reason] || [r.reason, 'badge-neutral'];
+              return `<tr ${openUserAttr(r.app_user_id, r.app_id)}>
+                <td class="font-medium">${escapeHtml(truncate(r.app_user_id, 18))}</td>
+                ${showAppCol() ? `<td>${escapeHtml(r.app_name || appLabel(r.app_id))}</td>` : ''}
+                <td><span class="badge ${meta[1]}">${escapeHtml(meta[0])}</span></td>
+                <td>${escapeHtml(r.product_id || '—')}</td>
+                <td>${flag(r.country)} ${escapeHtml(r.country || '—')}</td>
+                <td class="text-right">${fmtMoney(r.price)}</td>
+                <td class="text-right">${fmtMoney(r.mrr)}</td>
+                <td class="text-right">${r.expiration_ms ? fmtCountdown(r.expiration_ms) : '—'}</td>
+                <td>${fmtRel(r.last_event_ms)}</td>
+              </tr>`;
+            }).join('') || `<tr><td colspan="${queueCols}">${emptyState('No recoverable subscribers')}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+      ${queue.total > queue.rows.length ? `<p class="note mt-3">Showing ${fmtNum(queue.rows.length)} of ${fmtNum(queue.total)}, soonest expiration first. Totals above include everyone.</p>` : ''}
+    </section>
+
+    <section class="card">
+      <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div>
+          <h3 class="font-semibold">Cohort retention</h3>
+          <p class="note mt-1">${escapeHtml(cohorts.basis)}</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <select id="ins-product" aria-label="Product">
+            <option value="">All products</option>
+            ${cohorts.products.map((p) => `<option value="${escapeHtml(p.product_id)}" ${cohorts.product === p.product_id ? 'selected' : ''}>${escapeHtml(p.product_id)} · ${fmtNum(p.size)}</option>`).join('')}
+          </select>
+          <button type="button" class="btn-ghost" id="csv-cohorts">CSV</button>
+        </div>
+      </div>
+      ${cohortTable(cohorts.cohorts)}
+    </section>
+
+    ${m1Rows.length > 1 ? `
+      <section class="card">
+        <h3 class="font-semibold mb-3">Latest measurable month-1 retention by app</h3>
+        <table class="table">
+          <thead><tr><th>App</th><th>Cohort</th><th class="text-right">Size</th><th class="text-right">Still paying</th></tr></thead>
+          <tbody>
+            ${m1Rows.map((r) => `<tr>
+              <td class="font-medium">${escapeHtml(r.name)}</td>
+              <td>${escapeHtml(r.month)}</td>
+              <td class="text-right">${fmtNum(r.size)}</td>
+              <td class="text-right font-semibold">${fmtPct(r.rate, 0)}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </section>` : ''}
+  `;
+
+  $$('[data-ins-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => setInsightsQuery({ preset: btn.dataset.insPreset, product }));
+  });
+  $('#ins-product')?.addEventListener('change', (e) => {
+    setInsightsQuery({ preset, product: e.target.value });
+  });
+  $('#csv-mrr')?.addEventListener('click', () => downloadCsv(
+    `mrr-bridge-${m.range.from}-${m.range.to}.csv`,
+    ['app', 'opening', 'new', 'reactivation', 'expansion', 'contraction', 'churn', 'closing'],
+    [['All', m.opening, m.new, m.reactivation, m.expansion, m.contraction, m.churn, m.closing],
+      ...m.by_app.map((a) => [a.name, a.opening, a.new, a.reactivation, a.expansion, a.contraction, a.churn, a.closing])],
+  ));
+  $('#csv-cash')?.addEventListener('click', () => downloadCsv(
+    'expected-cash-30d.csv',
+    ['date', 'renewals', 'amount'],
+    cash.by_day.map((d) => [d.date, d.count, d.amount]),
+  ));
+  $('#csv-queue')?.addEventListener('click', () => downloadCsv(
+    'recoverable-subscribers.csv',
+    ['app', 'subscriber', 'reason', 'product', 'country', 'price', 'mrr', 'days_left'],
+    queue.rows.map((r) => [r.app_name, r.app_user_id, r.reason, r.product_id, r.country, r.price, r.mrr, r.days_left]),
+  ));
+  $('#csv-cohorts')?.addEventListener('click', () => downloadCsv(
+    'cohort-retention.csv',
+    ['month', 'size', 'm0', 'm1', 'm2', 'm3', 'm4', 'm5', 'm6'],
+    cohorts.cohorts.map((c) => [c.month, c.size, ...c.rates.map((rate) => (rate == null ? '' : rate))]),
+  ));
+
+  charts.mrrParts = new Chart($('#mrrParts'), {
+    type: 'bar',
+    data: {
+      labels: ['New', 'Reactivation', 'Expansion', 'Contraction', 'Churn'],
+      datasets: [{
+        label: 'MRR',
+        data: [m.new, m.reactivation, m.expansion, m.contraction, m.churn],
+        backgroundColor: ['#34d399', '#6ee7b7', '#60a5fa', '#fbbf24', '#f87171'],
+      }],
+    },
+    options: {
+      ...chartBaseOpts(),
+      indexAxis: 'y',
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => fmtMoney(c.raw) } } },
+    },
+  });
+  charts.cashDays = new Chart($('#cashDays'), {
+    type: 'bar',
+    data: {
+      labels: cash.by_day.map((d) => d.date.slice(5)),
+      datasets: [{ label: 'Expected', data: cash.by_day.map((d) => d.amount), backgroundColor: '#7c5cff' }],
+    },
+    options: {
+      ...chartBaseOpts(),
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => fmtMoney(c.raw) } } },
+    },
+  });
+}
+
 // ============================================================
 // ROUTER
 // ============================================================
@@ -1832,6 +2174,7 @@ const routes = {
   churn:       renderChurn,
   products:    renderProducts,
   revenue:     renderRevenue,
+  insights:    renderInsights,
   geography:   renderGeography,
   debug:       renderDebug,
 };

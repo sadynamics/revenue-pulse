@@ -773,8 +773,13 @@ function presentMove(raw) {
   };
   const summed = money(out.opening + out.new + out.reactivation + out.expansion - out.contraction - out.churn);
   const drift = money(out.closing - summed);
-  if (drift > 0) out.expansion = money(out.expansion + drift);
-  else if (drift < 0) out.contraction = money(out.contraction - drift);
+  if (drift > 0) {
+    const key = ['expansion', 'new', 'reactivation'].find((name) => out[name] > 0) || 'expansion';
+    out[key] = money(out[key] + drift);
+  } else if (drift < 0) {
+    const key = ['churn', 'contraction'].find((name) => out[name] > 0) || 'contraction';
+    out[key] = money(out[key] - drift);
+  }
   out.net = money(out.closing - out.opening);
   return out;
 }

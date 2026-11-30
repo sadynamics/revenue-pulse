@@ -176,10 +176,20 @@ function applyEnvBodyClass() {
 }
 
 // Chart palette
-const PALETTE = ['#7c5cff','#22c55e','#f59e0b','#ef4444','#3b82f6','#ec4899','#14b8a6','#eab308','#a855f7','#f97316'];
-Chart.defaults.color = '#9ca3c4';
-Chart.defaults.borderColor = '#2a2f4477';
-Chart.defaults.font.family = "'Inter', ui-sans-serif, system-ui";
+const PALETTE = ['#7c5cff','#34d399','#fbbf24','#f87171','#60a5fa','#f472b6','#2dd4bf','#eab308','#c084fc','#fb923c'];
+Chart.defaults.color = '#9aa0b8';
+Chart.defaults.borderColor = 'rgba(255,255,255,0.06)';
+Chart.defaults.font.family = "'Plus Jakarta Sans', Inter, ui-sans-serif, system-ui";
+Chart.defaults.elements.bar.borderRadius = 5;
+Chart.defaults.elements.line.tension = 0.35;
+Chart.defaults.plugins.legend.labels.boxWidth = 8;
+Chart.defaults.plugins.legend.labels.boxHeight = 8;
+Chart.defaults.plugins.legend.labels.usePointStyle = true;
+Chart.defaults.plugins.tooltip.backgroundColor = '#161922';
+Chart.defaults.plugins.tooltip.borderColor = 'rgba(255,255,255,0.08)';
+Chart.defaults.plugins.tooltip.borderWidth = 1;
+Chart.defaults.plugins.tooltip.padding = 10;
+Chart.defaults.plugins.tooltip.cornerRadius = 10;
 
 let charts = {};
 function destroyCharts() {
@@ -293,9 +303,9 @@ async function renderOverview() {
       </div>
       <div class="card">
         <h3 class="font-semibold mb-3">Upcoming renewals (7d)</h3>
-        <div class="space-y-2 max-h-[420px] overflow-y-auto">
+          <div class="scroll-pane space-y-1">
           ${s.upcoming_renewals.length ? s.upcoming_renewals.map(r => `
-            <div class="flex items-center justify-between p-2 rounded-lg hover:bg-ink-800 cursor-pointer" onclick="location.hash='#subscribers?u=${encodeURIComponent(r.app_user_id)}'">
+            <div class="renewal-row" onclick="location.hash='#subscribers?u=${encodeURIComponent(r.app_user_id)}'">
               <div class="min-w-0">
                 <div class="text-sm font-medium truncate">${r.app_user_id}</div>
                 <div class="text-xs text-ink-400">${r.current_product_id} · ${r.period_type || ''}</div>
@@ -351,7 +361,7 @@ async function renderSubscribers() {
           <option value="expired">Expired</option>
           <option value="billing_issue">Billing issue</option>
         </select>
-        <button id="sub-refresh" class="btn-ghost text-sm">↻</button>
+        <button id="sub-refresh" class="btn-ghost" type="button">Refresh</button>
       </div>
       <div id="sub-table"></div>
     </section>
@@ -411,7 +421,7 @@ async function renderEvents() {
           <option value="all">All types</option>
           ${Object.keys(EVT_META).map(t => `<option value="${t}">${EVT_META[t].label} (${t})</option>`).join('')}
         </select>
-        <button id="ev-refresh" class="btn-ghost text-sm">↻</button>
+        <button id="ev-refresh" class="btn-ghost" type="button">Refresh</button>
       </div>
       <div id="ev-table"></div>
     </section>
@@ -517,7 +527,7 @@ async function renderChurn() {
     type: 'doughnut',
     data: {
       labels: reasons.map(r => r.reason),
-      datasets: [{ data: reasons.map(r => r.count), backgroundColor: PALETTE, borderWidth: 0 }]
+      datasets: [{ data: reasons.map(r => r.count), backgroundColor: PALETTE, borderWidth: 3, borderColor: '#10131a', hoverOffset: 6 }]
     },
     options: { plugins: { legend: { position: 'bottom' } }, cutout: '60%' }
   });
@@ -527,8 +537,8 @@ async function renderChurn() {
     data: {
       labels: daily.map(d => d.date.slice(5)),
       datasets: [
-        { label: 'Churned',      data: daily.map(d => d.churned),      backgroundColor: '#ef4444' },
-        { label: 'Cancellations', data: daily.map(d => d.cancellations), backgroundColor: '#f59e0b' },
+        { label: 'Churned',      data: daily.map(d => d.churned),      backgroundColor: '#f87171' },
+        { label: 'Cancellations', data: daily.map(d => d.cancellations), backgroundColor: '#fbbf24' },
       ]
     },
     options: chartBaseOpts({ stacked: true })
@@ -579,7 +589,7 @@ async function renderProducts() {
     type: 'doughnut',
     data: {
       labels: stores.map(s => s.store),
-      datasets: [{ data: stores.map(s => s.subscribers), backgroundColor: PALETTE, borderWidth: 0 }]
+      datasets: [{ data: stores.map(s => s.subscribers), backgroundColor: PALETTE, borderWidth: 3, borderColor: '#10131a', hoverOffset: 6 }]
     },
     options: { plugins: { legend: { position: 'bottom' } }, cutout: '60%' }
   });
@@ -610,7 +620,7 @@ async function renderGeography() {
     type: 'bar',
     data: {
       labels: countries.map(c => c.country),
-      datasets: [{ label: 'Subscribers', data: countries.map(c => c.subscribers), backgroundColor: '#22c55e' }]
+      datasets: [{ label: 'Subscribers', data: countries.map(c => c.subscribers), backgroundColor: '#34d399' }]
     },
     options: { ...chartBaseOpts(), indexAxis: 'y' }
   });
@@ -641,15 +651,15 @@ async function renderDebug() {
             New users are auto-backfilled in the background. You can also trigger a sync per-user from the Subscribers list, or backfill everything via <code>npm run backfill</code>.
           </div>
         </div>
-        <button id="backfill-all-btn" class="btn-ghost text-sm" ${cfg.appstore_api_configured ? '' : 'disabled'} title="Backfill every user currently in the DB">
-          🔁 Backfill all users
+        <button id="backfill-all-btn" class="btn-ghost" type="button" ${cfg.appstore_api_configured ? '' : 'disabled'} title="Backfill every user currently in the DB">
+          Backfill all users
         </button>
       </div>
       <div id="backfill-status" class="hidden mt-3 text-sm"></div>
       <div class="mt-4 pt-4 border-t border-ink-700/60">
         <div class="flex items-center gap-2 flex-wrap">
-          <button id="reconcile-run-btn" class="btn-ghost text-sm" ${cfg.appstore_api_configured ? '' : 'disabled'}>🛠 Run reconcile now</button>
-          <button id="reconcile-refresh-btn" class="btn-ghost text-sm">↻ Refresh reconcile status</button>
+          <button id="reconcile-run-btn" class="btn-ghost" type="button" ${cfg.appstore_api_configured ? '' : 'disabled'}>Run reconcile</button>
+          <button id="reconcile-refresh-btn" class="btn-ghost" type="button">Refresh status</button>
         </div>
         <div id="reconcile-status" class="text-xs text-ink-400 mt-2"></div>
       </div>
@@ -695,8 +705,8 @@ async function renderDebug() {
           <option value="Sandbox">Sandbox</option>
           <option value="Production">Production</option>
         </select>
-        <button id="apple-test-send-btn" class="btn-ghost text-sm" ${cfg.appstore_api_configured ? '' : 'disabled'}>🚀 Send Apple test</button>
-        <button id="apple-test-poll-btn" class="btn-ghost text-sm" disabled>🔎 Check status</button>
+        <button id="apple-test-send-btn" class="btn-ghost" type="button" ${cfg.appstore_api_configured ? '' : 'disabled'}>Send Apple test</button>
+        <button id="apple-test-poll-btn" class="btn-ghost" type="button" disabled>Check status</button>
       </div>
       <div id="apple-test-status" class="text-xs text-ink-400"></div>
     </section>
@@ -956,11 +966,11 @@ async function openSubscriber(id) {
       </div>
       <div class="flex items-center gap-2 shrink-0">
         ${canSync
-          ? `<button id="sub-sync-btn" class="btn-ghost text-sm" data-id="${encodeURIComponent(s.app_user_id)}" title="Pull this user's full purchase history from the App Store Server API">🔄 Sync from App Store</button>`
+          ? `<button id="sub-sync-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" title="Pull this user's full purchase history from the App Store Server API">Sync from App Store</button>`
           : `<span class="text-xs text-ink-400" title="Set APPSTORE_ISSUER_ID, APPSTORE_KEY_ID, APPSTORE_PRIVATE_KEY[_PATH], APPSTORE_BUNDLE_ID to enable">App Store API not configured</span>`
         }
-        ${canSync ? `<button id="sub-status-refresh-btn" class="btn-ghost text-sm" data-id="${encodeURIComponent(s.app_user_id)}" title="Refresh live Apple status">🛰 Refresh Apple status</button>` : ''}
-        <button class="btn-ghost text-sm" onclick="document.getElementById('sub-modal').classList.add('hidden')">✕</button>
+        ${canSync ? `<button id="sub-status-refresh-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" title="Refresh live Apple status">Refresh Apple status</button>` : ''}
+        <button class="btn-ghost" type="button" onclick="document.getElementById('sub-modal').classList.add('hidden')">Close</button>
       </div>
     </div>
     <div id="sub-sync-status" class="hidden mb-4 text-sm"></div>
@@ -1021,7 +1031,7 @@ document.addEventListener('click', async (e) => {
     const id = decodeURIComponent(syncBtn.dataset.id);
     const status = $('#sub-sync-status');
     syncBtn.disabled = true;
-    syncBtn.textContent = '⏳ Syncing…';
+    syncBtn.textContent = 'Syncing…';
     status.classList.remove('hidden');
     status.className = 'mb-4 text-sm text-ink-400';
     status.textContent = 'Pulling full transaction history from the App Store Server API…';
@@ -1036,7 +1046,7 @@ document.addEventListener('click', async (e) => {
       status.className = 'mb-4 text-sm text-rose-400';
       status.textContent = `✕ Sync failed: ${err.message}`;
       syncBtn.disabled = false;
-      syncBtn.textContent = '🔄 Sync from App Store';
+      syncBtn.textContent = 'Sync from App Store';
     }
   }
 
@@ -1045,12 +1055,12 @@ document.addEventListener('click', async (e) => {
     const id = decodeURIComponent(statusBtn.dataset.id);
     statusBtn.disabled = true;
     const old = statusBtn.textContent;
-    statusBtn.textContent = '⏳ Refreshing…';
+    statusBtn.textContent = 'Refreshing…';
     try {
       await openSubscriber(id);
     } finally {
       statusBtn.disabled = false;
-      statusBtn.textContent = old || '🛰 Refresh Apple status';
+      statusBtn.textContent = old || 'Refresh Apple status';
     }
   }
 });
@@ -1069,10 +1079,10 @@ function chartBaseOpts(extra = {}) {
     responsive: true,
     plugins: { legend: { display: true, position: 'top' } },
     scales: {
-      x: { grid: { display: false }, ticks: { color: '#6b7194' } },
-      y: { grid: { color: '#2a2f4455' }, ticks: { color: '#6b7194' },
+      x: { grid: { display: false }, ticks: { color: '#8b90a5' } },
+      y: { grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#8b90a5' },
            stacked: !!extra.stacked },
-      ...(extra.stacked ? { x: { stacked: true, grid: { display: false }, ticks: { color: '#6b7194' } } } : {}),
+      ...(extra.stacked ? { x: { stacked: true, grid: { display: false }, ticks: { color: '#8b90a5' } } } : {}),
     }
   };
 }
@@ -1096,9 +1106,9 @@ function drawMrr(series) {
         legend: { display: false },
         tooltip: { callbacks: { label: (c) => fmtMoney(c.raw) } }
       },
-      scales: { x: { grid: { display: false }, ticks: { color: '#6b7194' } },
-                y: { grid: { color: '#2a2f4455' },
-                     ticks: { color: '#6b7194', callback: (v) => '$' + v } } }
+      scales: { x: { grid: { display: false }, ticks: { color: '#8b90a5' } },
+                y: { grid: { color: 'rgba(255,255,255,0.05)' },
+                     ticks: { color: '#8b90a5', callback: (v) => '$' + v } } }
     }
   });
 }
@@ -1109,8 +1119,8 @@ function drawRevenueDaily(daily) {
     data: {
       labels: daily.map(d => d.date.slice(5)),
       datasets: [
-        { label: 'Revenue', data: daily.map(d => d.revenue), backgroundColor: '#22c55e' },
-        { label: 'Refunds', data: daily.map(d => -d.refunds), backgroundColor: '#ef4444' },
+        { label: 'Revenue', data: daily.map(d => d.revenue), backgroundColor: '#34d399' },
+        { label: 'Refunds', data: daily.map(d => -d.refunds), backgroundColor: '#f87171' },
         {
           label: 'Net',
           type: 'line',
@@ -1127,8 +1137,8 @@ function drawRevenueDaily(daily) {
     options: {
       ...chartBaseOpts(),
       plugins: { legend: { position: 'top' }, tooltip: { callbacks: { label: (c) => c.dataset.label + ': ' + fmtMoney(c.dataset.label === 'Refunds' ? Math.abs(c.raw) : c.raw) } } },
-      scales: { x: { stacked: true, grid: { display: false }, ticks: { color: '#6b7194' } },
-                y: { stacked: true, grid: { color: '#2a2f4455' }, ticks: { color: '#6b7194', callback: (v) => '$' + v } } }
+      scales: { x: { stacked: true, grid: { display: false }, ticks: { color: '#8b90a5' } },
+                y: { stacked: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#8b90a5', callback: (v) => '$' + v } } }
     }
   });
 }
@@ -1140,13 +1150,13 @@ function drawGrowthDaily(daily) {
       labels: daily.map(d => d.date.slice(5)),
       datasets: [
         { label: 'New subscribers', data: daily.map(d => d.new_subs), backgroundColor: '#7c5cff' },
-        { label: 'Churned',         data: daily.map(d => -d.churned), backgroundColor: '#ef4444' },
+        { label: 'Churned',         data: daily.map(d => -d.churned), backgroundColor: '#f87171' },
       ]
     },
     options: {
       ...chartBaseOpts(),
-      scales: { x: { stacked: true, grid: { display: false }, ticks: { color: '#6b7194' } },
-                y: { stacked: true, grid: { color: '#2a2f4455' }, ticks: { color: '#6b7194' } } }
+      scales: { x: { stacked: true, grid: { display: false }, ticks: { color: '#8b90a5' } },
+                y: { stacked: true, grid: { color: 'rgba(255,255,255,0.05)' }, ticks: { color: '#8b90a5' } } }
     }
   });
 }
@@ -1159,8 +1169,8 @@ function drawActiveTrend(series) {
       datasets: [{
         label: 'Active',
         data: series.map(s => s.active),
-        borderColor: '#22c55e',
-        backgroundColor: 'rgba(34,197,94,.15)',
+        borderColor: '#34d399',
+        backgroundColor: 'rgba(52,211,153,.14)',
         fill: true, tension: .3, pointRadius: 0, borderWidth: 2,
       }]
     },
@@ -1173,7 +1183,9 @@ function drawActiveTrend(series) {
 // ============================================================
 
 function kpiCard(label, value, delta) {
-  const deltaHtml = delta != null ? `<div class="kpi-delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)}% vs prev</div>` : '';
+  const deltaHtml = delta != null
+    ? `<div class="kpi-delta ${delta >= 0 ? 'up' : 'down'}">${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta).toFixed(1)}% <span>vs prev</span></div>`
+    : '';
   return `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-value">${value}</div>${deltaHtml}</div>`;
 }
 
@@ -1185,21 +1197,21 @@ function kpiCard(label, value, delta) {
 function envBanner(mode) {
   if (mode === 'sandbox') {
     return `
-      <div class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex items-center gap-3 text-sm">
-        <span class="text-lg">🧪</span>
-        <div class="flex-1">
-          <div class="font-semibold text-amber-200">Sandbox mode</div>
-          <div class="text-amber-300/80 text-xs">All numbers below are <b>test transactions only</b>. Switch the Env selector to Production to see real revenue.</div>
+      <div class="banner banner-warn">
+        <span class="banner-dot"></span>
+        <div>
+          <strong>Sandbox mode</strong>
+          <p>All numbers below are test transactions only. Switch Env to Production to see real revenue.</p>
         </div>
       </div>`;
   }
   if (mode === 'all') {
     return `
-      <div class="rounded-xl border border-sky-500/40 bg-sky-500/10 px-4 py-3 flex items-center gap-3 text-sm">
-        <span class="text-lg">🔀</span>
-        <div class="flex-1">
-          <div class="font-semibold text-sky-200">Production + Sandbox combined</div>
-          <div class="text-sky-300/80 text-xs">Sandbox transactions are mixed in. Switch back to Production for clean revenue numbers.</div>
+      <div class="banner banner-info">
+        <span class="banner-dot"></span>
+        <div>
+          <strong>Production and Sandbox combined</strong>
+          <p>Sandbox transactions are mixed in. Switch back to Production for clean revenue numbers.</p>
         </div>
       </div>`;
   }
@@ -1223,7 +1235,7 @@ function flag(cc) {
 }
 
 function emptyState(msg) {
-  return `<div class="py-12 text-center text-ink-400 text-sm">${msg}</div>`;
+  return `<div class="empty">${msg}</div>`;
 }
 
 function escapeHtml(s) {
@@ -1348,8 +1360,8 @@ function setTitle(title, sub) {
   // Append a small env hint to the subtitle so non-overview pages also show
   // which dataset the user is currently looking at.
   const envHint =
-    STATE.env === 'sandbox' ? ' · 🧪 Sandbox'
-    : STATE.env === 'all'   ? ' · 🔀 Prod + Sandbox'
+    STATE.env === 'sandbox' ? ' · Sandbox'
+    : STATE.env === 'all'   ? ' · Production + Sandbox'
     : '';
   $('#page-sub').textContent = (sub || '') + envHint;
   $('#last-updated').textContent = 'updated ' + new Date().toLocaleTimeString();
@@ -1359,16 +1371,21 @@ function debounce(fn, wait = 200) {
   let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), wait); };
 }
 
+function stripEmoji(s) {
+  return String(s ?? '').replace(/\p{Extended_Pictographic}|\uFE0F/gu, '').replace(/\s{2,}/g, ' ').trim();
+}
+
 function renderNotifRow(n) {
   const sevCls = n.severity === 'success' ? 'badge-ok'
                : n.severity === 'warning' ? 'badge-warn'
                : n.severity === 'danger'  ? 'badge-bad' : 'badge-info';
+  const label = EVT_META[n.type]?.label || n.type;
   return `
-    <div class="flex items-center gap-3 p-2 rounded-lg hover:bg-ink-800 cursor-pointer" ${n.app_user_id ? `onclick="location.hash='#subscribers?u=${encodeURIComponent(n.app_user_id)}'"` : ''}>
-      <span class="badge ${sevCls}">${n.type}</span>
+    <div class="feed-row" ${n.app_user_id ? `onclick="location.hash='#subscribers?u=${encodeURIComponent(n.app_user_id)}'"` : ''}>
+      <span class="badge ${sevCls}">${label}</span>
       <div class="flex-1 min-w-0">
-        <div class="text-sm truncate">${n.title}</div>
-        <div class="text-xs text-ink-400 truncate">${n.body || ''}</div>
+        <div class="text-sm truncate">${stripEmoji(n.title)}</div>
+        <div class="text-xs text-ink-400 truncate">${stripEmoji(n.body || '')}</div>
       </div>
       <div class="text-xs text-ink-400 shrink-0">${fmtRel(n.created_at_ms)}</div>
     </div>`;
@@ -1389,7 +1406,7 @@ function startSse() {
   _sse = es;
   es.addEventListener('hello', () => {
     $('#live-dot').classList.add('live-on');
-    $('#live-text').textContent = 'live';
+    $('#live-text').textContent = 'Live';
   });
   es.addEventListener('event', (e) => {
     const { notification: n } = JSON.parse(e.data);
@@ -1405,7 +1422,7 @@ function startSse() {
   });
   es.onerror = () => {
     $('#live-dot').classList.remove('live-on');
-    $('#live-text').textContent = 'reconnecting…';
+    $('#live-text').textContent = 'Reconnecting';
   };
   return es;
 }
@@ -1423,8 +1440,8 @@ function showToast(n) {
   el.innerHTML = `
     <div class="flex items-start gap-3">
       <div class="flex-1 min-w-0">
-        <div class="text-sm font-medium text-white">${n.title}</div>
-        <div class="text-xs text-ink-300 truncate">${n.body || ''}</div>
+        <div class="text-sm font-medium text-white">${stripEmoji(n.title)}</div>
+        <div class="text-xs text-ink-300 truncate">${stripEmoji(n.body || '')}</div>
         <div class="text-[10px] text-ink-400 mt-1">${n.type}</div>
       </div>
       ${n.amount_usd ? `<div class="text-sm font-semibold text-white shrink-0">${fmtMoney(n.amount_usd)}</div>` : ''}
@@ -1455,8 +1472,15 @@ async function route() {
   const [name] = hash.split('?');
   const fn = routes[name] || routes.overview;
 
-  $$('.nav-link').forEach(a => a.classList.toggle('active', a.dataset.route === (name in routes ? name : 'overview')));
-  $('#page').innerHTML = `<div class="text-ink-400">Loading…</div>`;
+  const active = name in routes ? name : 'overview';
+  $$('.nav-link').forEach(a => {
+    const on = a.dataset.route === active;
+    a.classList.toggle('active', on);
+    if (on) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+  document.body.classList.remove('nav-open');
+  $('#page').innerHTML = `<div class="page-loading"><span class="spinner"></span><span>Loading</span></div>`;
   try { await fn(); } catch (err) {
     $('#page').innerHTML = `<div class="card"><div class="text-red-400 font-medium mb-2">Failed to load</div><pre class="text-xs text-ink-400">${err.message}</pre></div>`;
   }
@@ -1464,6 +1488,8 @@ async function route() {
 
 window.addEventListener('hashchange', route);
 $('#refresh-btn').addEventListener('click', route);
+$('#nav-toggle')?.addEventListener('click', () => document.body.classList.toggle('nav-open'));
+$('#nav-scrim')?.addEventListener('click', () => document.body.classList.remove('nav-open'));
 
 // App selector — re-route + reconnect SSE on change.
 $('#app-select')?.addEventListener('change', (e) => {

@@ -57,6 +57,9 @@ app.use('/sse', basicAuth, sse);
 app.use('/', basicAuth, express.static(resolve(__dirname, '../public'), {
   maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
   extensions: ['html'],
+  setHeaders(res, filePath) {
+    if (filePath.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+  },
 }));
 
 app.use((err, req, res, next) => {

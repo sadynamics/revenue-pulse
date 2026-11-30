@@ -54,6 +54,7 @@ export function buildEvent(src = {}) {
     original_transaction_id: src.original_transaction_id || null,
     web_order_line_item_id: src.web_order_line_item_id || null,
     offer_code: src.offer_code || null,
+    auto_renew_status: src.auto_renew_status == null ? null : Number(src.auto_renew_status),
     raw_json: typeof src.raw_json === 'string' ? src.raw_json : JSON.stringify(src.raw_json || src),
     received_at_ms: Date.now(),
   };
@@ -202,13 +203,21 @@ function applyEventToSubscriber(existing, ev) {
       break;
 
     case 'BILLING_ISSUE':
+      // Grace period and billing retry keep auto-renew on. Only a real
+      // auto-renew status of 0 means the subscriber turned renewal off.
       sub.status = 'billing_issue';
-      sub.will_renew = 0;
+      if (ev.auto_renew_status === 0) sub.will_renew = 0;
+      else if (ev.auto_renew_status === 1) sub.will_renew = 1;
       break;
 
     case 'REFUND':
       sub.refunded_usd = Number(((sub.refunded_usd || 0) + Math.abs(ev.price_usd || 0)).toFixed(4));
       sub.ltv_usd = Number(((sub.ltv_usd || 0) - Math.abs(ev.price_usd || 0)).toFixed(4));
+      break;
+
+    case 'REFUND_REVERSED':
+      sub.refunded_usd = Number(Math.max(0, (sub.refunded_usd || 0) - Math.abs(ev.price_usd || 0)).toFixed(4));
+      sub.ltv_usd = Number(((sub.ltv_usd || 0) + Math.abs(ev.price_usd || 0)).toFixed(4));
       break;
 
     case 'TRANSFER':
@@ -246,6 +255,7 @@ function buildNotification(ev, eventRowId) {
     BILLING_ISSUE:         { title: `💳 Billing retry`,     severity: 'danger',   body: `${user}` },
     SUBSCRIPTION_PAUSED:   { title: `⏸️ Paused`,            severity: 'warning',  body: `${user}` },
     REFUND:                { title: `↩️ Refund`,            severity: 'danger',   body: `${priceFmt} · ${user}` },
+    REFUND_REVERSED:       { title: `↪️ Refund reversed`,  severity: 'success',  body: `${priceFmt} · ${user}` },
     SUBSCRIPTION_EXTENDED: { title: `⏩ Extended`,          severity: 'info',     body: `${user}` },
     PRICE_INCREASE_CONSENT:{ title: `💲 Price increase`,    severity: 'info',     body: `${user}` },
     TRANSFER:              { title: `🔁 Family share`,      severity: 'info',     body: `${user}` },
@@ -289,6 +299,74 @@ export const ingestEvent = db.transaction((normalizedEv) => {
     notification: { id: notifInfo.lastInsertRowid, ...notif },
   };
 });
+
+/**
+ * One-time, idempotent correction of Apple notifications already stored:
+ * paid resubscribes were saved as UNCANCELLATION, so the charge never entered
+ * revenue or LTV. Reconciled expirations were stamped when we noticed them
+ * rather than when Apple says the period ended.
+ */
+export function repairStoredAppleEvents() {
+  const repair = db.transaction(() => {
+    const reclassified = db.prepare(`
+      UPDATE events
+      SET type = 'RENEWAL'
+      WHERE type = 'UNCANCELLATION'
+        AND (
+          (
+            instr(raw_json, '"notificationType":"SUBSCRIBED"') > 0
+            AND instr(raw_json, '"subtype":"RESUBSCRIBE"') > 0
+          )
+          OR (
+            instr(raw_json, '"notificationType":"OFFER_REDEEMED"') > 0
+            AND instr(raw_json, '"subtype":"RESUBSCRIBE"') > 0
+          )
+        )
+        AND (
+          transaction_id IS NULL
+          OR transaction_id = ''
+          OR NOT EXISTS (
+            SELECT 1 FROM events other
+            WHERE other.app_id = events.app_id
+              AND other.transaction_id = events.transaction_id
+              AND other.id != events.id
+              AND other.type IN ('INITIAL_PURCHASE', 'RENEWAL', 'NON_RENEWING_PURCHASE')
+          )
+        )
+      RETURNING app_id, app_user_id, price_usd
+    `).all();
+
+    const bump = db.prepare(`
+      UPDATE subscribers
+      SET ltv_usd = ROUND(COALESCE(ltv_usd, 0) + ?, 4),
+          renewals_count = COALESCE(renewals_count, 0) + 1
+      WHERE app_id = ? AND app_user_id = ?
+    `);
+    for (const row of reclassified) {
+      if (!row.app_user_id) continue;
+      bump.run(Number(row.price_usd) || 0, row.app_id || '', row.app_user_id);
+    }
+
+    const restamped = db.prepare(`
+      UPDATE events
+      SET event_timestamp_ms = expiration_at_ms
+      WHERE type = 'EXPIRATION'
+        AND event_id LIKE 'reconcile-%'
+        AND expiration_at_ms IS NOT NULL
+        AND event_timestamp_ms > expiration_at_ms + 21600000
+    `).run();
+
+    return { resubscribes: reclassified.length, expirations: restamped.changes };
+  });
+
+  const result = repair();
+  if (result.resubscribes || result.expirations) {
+    console.log(
+      `[repair] counted ${result.resubscribes} paid resubscribes as renewals; moved ${result.expirations} reconciled expiration timestamps onto Apple's expiresDate`
+    );
+  }
+  return result;
+}
 
 /** Ingest + realtime broadcast. */
 export function processEvent(normalizedEv) {

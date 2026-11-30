@@ -107,6 +107,7 @@ const EVENT_META = {
   BILLING_ISSUE:           { emoji: '💳', badge: 'BILLING',      severity: 'danger',  revenue: 'neutral' },
   SUBSCRIPTION_PAUSED:     { emoji: '⏸️', badge: 'PAUSED',       severity: 'warning', revenue: 'neutral' },
   REFUND:                  { emoji: '↩️', badge: 'REFUND',       severity: 'danger',  revenue: 'loss'    },
+  REFUND_REVERSED:         { emoji: '↪️', badge: 'REFUND REV',   severity: 'success', revenue: 'gain'    },
   REVOKE:                  { emoji: '🚫', badge: 'REVOKED',      severity: 'danger',  revenue: 'loss'    },
   SUBSCRIPTION_EXTENDED:   { emoji: '⏩', badge: 'EXTENDED',     severity: 'info',    revenue: 'neutral' },
   PRICE_INCREASE_CONSENT:  { emoji: '💲', badge: 'PRICE +',      severity: 'info',    revenue: 'neutral' },

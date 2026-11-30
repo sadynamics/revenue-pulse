@@ -11,10 +11,12 @@ import { webhook } from './routes/webhook.js';
 import { sse } from './routes/sse.js';
 import { startReconcileScheduler } from './services/reconcile.js';
 import './db.js';
+import { repairStoredAppleEvents } from './services/events.js';
 import { reloadApps, getApps } from './services/apps.js';
 import { startNotifyService } from './services/notify/index.js';
 
 reloadApps();
+repairStoredAppleEvents();
 startNotifyService();
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

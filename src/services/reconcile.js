@@ -34,7 +34,7 @@ function buildSyntheticDecoded({ notificationType, subtype = null, tx = null, re
     subtype,
     notificationUUID: `reconcile-${app?.id || 'def'}-${notificationType.toLowerCase()}-${seed}-${Date.now()}`,
     version: '2.0',
-    signedDate: Date.now(),
+    signedDate: notificationType === 'EXPIRED' ? (tx?.expiresDate || Date.now()) : Date.now(),
     data: {
       bundleId: tx?.bundleId || app?.bundle_id || null,
       environment,

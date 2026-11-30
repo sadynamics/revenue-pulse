@@ -146,7 +146,8 @@ function mapTypeAndSubtype(notificationType, subtype) {
   const direct = {
     // Yeni abonelikler
     'SUBSCRIBED:INITIAL_BUY':       'INITIAL_PURCHASE',
-    'SUBSCRIBED:RESUBSCRIBE':       'UNCANCELLATION',
+    // A resubscribe is a new charge. AUTO_RENEW_ENABLED is the no-charge re-enable.
+    'SUBSCRIBED:RESUBSCRIBE':       'RENEWAL',
 
     // Yenilemeler
     'DID_RENEW:':                   'RENEWAL',
@@ -186,7 +187,7 @@ function mapTypeAndSubtype(notificationType, subtype) {
 
     // Teklif / Fiyat
     'OFFER_REDEEMED:INITIAL_BUY':      'INITIAL_PURCHASE',
-    'OFFER_REDEEMED:RESUBSCRIBE':      'UNCANCELLATION',
+    'OFFER_REDEEMED:RESUBSCRIBE':      'RENEWAL',
     'OFFER_REDEEMED:UPGRADE':          'PRODUCT_CHANGE',
     'OFFER_REDEEMED:DOWNGRADE':        'PRODUCT_CHANGE',
     'OFFER_REDEEMED:':                 'PRODUCT_CHANGE',
@@ -314,9 +315,6 @@ export function mapNotification(decoded, { appId = null } = {}) {
   // Trial conversion bilgisi events.js içinde otomatik tespit edilir
   // (önceki dönem TRIAL ise gelen RENEWAL conversion sayılır). Burada set etmiyoruz.
 
-  // will_renew bilgisi renewalInfo.autoRenewStatus'tan gelir (0|1)
-  // (bunu doğrudan event'te kullanmıyoruz; CANCELLATION/UNCANCELLATION map'leri zaten yakalıyor)
-
   const base = {
     event_id: notificationUUID,
     app_id: appId,
@@ -347,6 +345,7 @@ export function mapNotification(decoded, { appId = null } = {}) {
     original_transaction_id: tx?.originalTransactionId || null,
     web_order_line_item_id: tx?.webOrderLineItemId || null,
     offer_code: tx?.offerIdentifier || ri?.offerIdentifier || null,
+    auto_renew_status: ri?.autoRenewStatus == null ? null : Number(ri.autoRenewStatus),
     raw_json: JSON.stringify(decoded),
   };
 

@@ -167,6 +167,21 @@ api.get('/churn-reasons', (req, res) => res.json(analytics.churnReasons(90, pick
 api.get('/top-subscribers', (req, res) => res.json(analytics.topSubscribers(20, pickApp(req)?.id || null, pickEnv(req))));
 api.get('/upcoming-renewals', (req, res) => res.json(analytics.upcomingRenewals(168, pickApp(req)?.id || null, pickEnv(req))));
 
+api.get('/new-subscribers', (req, res) => {
+  const kind = String(req.query.kind || 'all').toLowerCase();
+  res.json(analytics.newSubscribers({
+    preset: req.query.preset,
+    from: req.query.from,
+    to: req.query.to,
+    appId: pickApp(req)?.id || null,
+    env: pickEnv(req),
+    kind: kind === 'paid' || kind === 'trial' ? kind : 'all',
+    q: req.query.q,
+    limit: parseInt(req.query.limit, 10) || 50,
+    offset: parseInt(req.query.offset, 10) || 0,
+  }));
+});
+
 api.get('/subscribers', (req, res) => {
   const limit = Math.min(200, Math.max(1, parseInt(req.query.limit) || 50));
   const offset = Math.max(0, parseInt(req.query.offset) || 0);

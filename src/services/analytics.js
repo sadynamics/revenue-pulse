@@ -449,6 +449,10 @@ function resolveRange({ preset, from, to }) {
     return { preset: 'custom', fromMs: start, toExclusive: end + DAY_MS };
   }
 
+  if (key === 'today') {
+    return { preset: 'today', fromMs: todayStart, toExclusive: tomorrow };
+  }
+
   if (key === 'mtd') {
     const d = new Date(todayStart);
     return { preset: 'mtd', fromMs: Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1), toExclusive: tomorrow };
@@ -1132,6 +1136,172 @@ export function cohortRetention({ appId = null, env = 'production', product = nu
     cohorts: presentCohorts(overall),
     by_app: byApp,
     basis: 'Cohort month is the first paid event. Month N is still paying on the 1st of that later month. Trials do not start a cohort.',
+  };
+}
+
+function firstPurchaseQuery({ appId, env, kind, q }) {
+  const fA = appFilter(appId, 'e');
+  const fE = envFilter(env, 'e');
+  const mode = kind === 'trial' || kind === 'paid' ? kind : 'all';
+  const kindSql = mode === 'trial'
+    ? ` AND COALESCE(e.period_type, '') = 'TRIAL'`
+    : mode === 'paid'
+      ? ` AND COALESCE(e.period_type, '') != 'TRIAL'`
+      : '';
+  const needle = String(q || '').trim().slice(0, 80);
+  const qSql = needle ? ` AND e.app_user_id LIKE ?` : '';
+  const sql = `
+    WITH firsts AS (
+      SELECT e.app_id AS app_id, e.app_user_id AS app_user_id, MIN(e.event_timestamp_ms) AS first_ms
+      FROM events e
+      WHERE e.type = 'INITIAL_PURCHASE' AND e.event_timestamp_ms > 0
+        ${fA.sql}${fE.sql}
+      GROUP BY e.app_id, e.app_user_id
+    ),
+    picked AS (
+      SELECT MIN(e.id) AS id
+      FROM firsts f
+      JOIN events e
+        ON e.app_id = f.app_id
+       AND e.app_user_id = f.app_user_id
+       AND e.type = 'INITIAL_PURCHASE'
+       AND e.event_timestamp_ms = f.first_ms
+      WHERE f.first_ms >= ? AND f.first_ms < ?
+        ${kindSql}${qSql}
+      GROUP BY f.app_id, f.app_user_id
+    )
+  `;
+  return { sql, head: [...fA.params, ...fE.params], tail: needle ? [`%${needle}%`] : [], kind: mode };
+}
+
+/**
+ * Subscribers whose first INITIAL_PURCHASE falls in the range.
+ * A later resubscribe does not count again.
+ */
+export function newSubscribers({
+  preset, from, to, appId = null, env = 'production', kind = 'all', q = '', limit = 50, offset = 0,
+} = {}) {
+  const range = resolveRange({ preset, from, to });
+  const span = range.toExclusive - range.fromMs;
+  const query = firstPurchaseQuery({ appId, env, kind, q });
+  const bounds = [range.fromMs, range.toExclusive];
+  const params = [...query.head, ...bounds, ...query.tail];
+  const totals = db.prepare(`
+    ${query.sql}
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN COALESCE(e.period_type, '') = 'TRIAL' THEN 1 ELSE 0 END) AS trials,
+      SUM(CASE WHEN COALESCE(e.period_type, '') != 'TRIAL' THEN COALESCE(e.price_usd, 0) ELSE 0 END) AS revenue
+    FROM picked p
+    JOIN events e ON e.id = p.id
+  `).get(...params);
+  const prev = db.prepare(`
+    ${query.sql}
+    SELECT COUNT(*) AS total
+    FROM picked p
+    JOIN events e ON e.id = p.id
+  `).get(...query.head, range.fromMs - span, range.fromMs, ...query.tail);
+
+  const total = totals.total || 0;
+  const trials = totals.trials || 0;
+  const prevTotal = prev.total || 0;
+  const names = appNameMap();
+  const appRows = db.prepare(`
+    ${query.sql}
+    SELECT
+      COALESCE(e.app_id, '') AS app_id,
+      COUNT(*) AS total,
+      SUM(CASE WHEN COALESCE(e.period_type, '') = 'TRIAL' THEN 1 ELSE 0 END) AS trials,
+      SUM(CASE WHEN COALESCE(e.period_type, '') != 'TRIAL' THEN COALESCE(e.price_usd, 0) ELSE 0 END) AS revenue
+    FROM picked p
+    JOIN events e ON e.id = p.id
+    GROUP BY e.app_id
+  `).all(...params);
+
+  const dayRows = db.prepare(`
+    ${query.sql}
+    SELECT
+      CAST(e.event_timestamp_ms / 86400000 AS INTEGER) AS day,
+      COUNT(*) AS total,
+      SUM(CASE WHEN COALESCE(e.period_type, '') = 'TRIAL' THEN 1 ELSE 0 END) AS trials
+    FROM picked p
+    JOIN events e ON e.id = p.id
+    GROUP BY day
+  `).all(...params);
+  const unit = bucketUnit(span);
+  const byBucket = new Map();
+  for (const row of dayRows) {
+    const start = bucketStart(row.day * DAY_MS, unit, range.fromMs);
+    const acc = byBucket.get(start) || { total: 0, trials: 0 };
+    acc.total += row.total || 0;
+    acc.trials += row.trials || 0;
+    byBucket.set(start, acc);
+  }
+  const series = [];
+  const pushPoint = (cursor, date) => {
+    const acc = byBucket.get(cursor) || { total: 0, trials: 0 };
+    series.push({ date, total: acc.total, trials: acc.trials, paid: acc.total - acc.trials });
+  };
+  if (unit === 'month') {
+    let cursor = Date.UTC(new Date(range.fromMs).getUTCFullYear(), new Date(range.fromMs).getUTCMonth(), 1);
+    while (cursor < range.toExclusive) {
+      pushPoint(cursor, isoDay(cursor).slice(0, 7));
+      cursor = Date.UTC(new Date(cursor).getUTCFullYear(), new Date(cursor).getUTCMonth() + 1, 1);
+    }
+  } else {
+    const step = unit === 'week' ? 7 * DAY_MS : DAY_MS;
+    for (let cursor = range.fromMs; cursor < range.toExclusive; cursor += step) {
+      pushPoint(bucketStart(cursor, unit, range.fromMs), isoDay(cursor));
+    }
+  }
+
+  const cap = Math.min(1000, Math.max(1, limit));
+  const skip = Math.max(0, offset);
+  const items = db.prepare(`
+    ${query.sql}
+    SELECT
+      e.id, e.app_id, e.app_user_id, e.event_timestamp_ms, e.product_id, e.period_type,
+      e.country_code, e.store, e.price_usd, e.price, e.currency,
+      s.status, s.will_renew, s.expiration_ms, s.renewals_count, s.ltv_usd, s.trial_converted
+    FROM picked p
+    JOIN events e ON e.id = p.id
+    LEFT JOIN subscribers s ON s.app_id = e.app_id AND s.app_user_id = e.app_user_id
+    ORDER BY e.event_timestamp_ms DESC, e.id DESC
+    LIMIT ? OFFSET ?
+  `).all(...params, cap, skip).map((row) => ({
+    ...row,
+    started_as: row.period_type === 'TRIAL' ? 'trial' : 'paid',
+    price_usd: money(row.price_usd),
+    ltv_usd: money(row.ltv_usd),
+  }));
+
+  return {
+    preset: range.preset,
+    kind: query.kind,
+    range: {
+      from: isoDay(range.fromMs),
+      to: isoDay(range.toExclusive - DAY_MS),
+      days: Math.round(span / DAY_MS),
+    },
+    total,
+    paid: total - trials,
+    trials,
+    revenue: money(totals.revenue),
+    previous_total: prevTotal,
+    delta_pct: prevTotal > 0 ? Number((((total - prevTotal) / prevTotal) * 100).toFixed(1)) : null,
+    bucket: unit,
+    by_app: appRows.map((row) => ({
+      app_id: row.app_id,
+      name: names.get(row.app_id) || row.app_id || 'Unknown',
+      total: row.total || 0,
+      trials: row.trials || 0,
+      paid: (row.total || 0) - (row.trials || 0),
+      revenue: money(row.revenue),
+    })).sort((a, b) => b.total - a.total),
+    series,
+    items,
+    limit: cap,
+    offset: skip,
   };
 }
 

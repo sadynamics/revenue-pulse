@@ -430,6 +430,155 @@ function renderSubscribersTable({ total, items }) {
   `;
 }
 
+function setNewQuery(next) {
+  const q = new URLSearchParams();
+  q.set('preset', next.preset || '30d');
+  if (next.kind && next.kind !== 'all') q.set('kind', next.kind);
+  if (next.q) q.set('q', next.q);
+  const hash = `#new?${q}`;
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+async function renderNewSubscribers() {
+  const params = new URLSearchParams((location.hash.split('?')[1]) || '');
+  const preset = params.get('preset') || localStorage.getItem('rp.new.preset') || '30d';
+  const kind = params.get('kind') || 'all';
+  const search = params.get('q') || '';
+  localStorage.setItem('rp.new.preset', preset);
+  let offset = Math.max(0, parseInt(params.get('offset'), 10) || 0);
+  const limit = 50;
+  const presets = [['today', 'Today'], ['7d', '7 days'], ['30d', '30 days'], ['90d', '90 days'], ['mtd', 'Month to date']];
+  const kinds = [['all', 'All'], ['paid', 'Paid'], ['trial', 'Trials']];
+
+  const load = async () => {
+    destroyCharts();
+    const query = new URLSearchParams({ preset, kind, limit: String(limit), offset: String(offset) });
+    if (search) query.set('q', search);
+    const data = await api(`/new-subscribers?${query}`);
+    setTitle('New subscribers', `${data.range.from} → ${data.range.to} · first subscription only`);
+    const appHead = showAppCol() ? '<th>App</th>' : '';
+    $('#page').innerHTML = `
+      <section class="card">
+        <div class="flex flex-wrap items-center gap-2">
+          ${presets.map(([id, label]) => `
+            <button type="button" class="btn-ghost range-btn ${data.preset === id ? 'is-on' : ''}" data-new-preset="${id}">${label}</button>
+          `).join('')}
+          ${kinds.map(([id, label]) => `
+            <button type="button" class="btn-ghost range-btn ${data.kind === id ? 'is-on' : ''}" data-new-kind="${id}">${label}</button>
+          `).join('')}
+          <input id="new-q" type="search" placeholder="Search user id…" value="${escapeHtml(search)}" class="flex-1 min-w-52" />
+          <button type="button" class="btn-ghost" id="csv-new">CSV</button>
+        </div>
+        <p class="note mt-3">Each person appears once, on the day of their first subscription. A later renewal or resubscribe stays off this list.</p>
+      </section>
+      <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+        ${kpiCard('First subscriptions', fmtNum(data.total), data.delta_pct)}
+        ${kpiCard('Paid starts', fmtNum(data.paid))}
+        ${kpiCard('Trial starts', fmtNum(data.trials))}
+        ${kpiCard('First charge', fmtMoney(data.revenue))}
+      </section>
+      ${data.series.length ? `
+        <section class="card">
+          <h3 class="font-semibold mb-3">New subscribers ${data.bucket === 'month' ? 'per month' : data.bucket === 'week' ? 'per week' : 'per day'}</h3>
+          <div class="h-56"><canvas id="newSeries"></canvas></div>
+        </section>` : ''}
+      ${data.by_app.length > 1 ? `
+        <section class="card">
+          <h3 class="font-semibold mb-3">By application</h3>
+          <table class="table">
+            <thead><tr><th>App</th><th class="text-right">Paid</th><th class="text-right">Trials</th><th class="text-right">Total</th><th class="text-right">First charge</th></tr></thead>
+            <tbody>
+              ${data.by_app.map((a) => `<tr>
+                <td class="font-medium">${escapeHtml(a.name)}</td>
+                <td class="text-right">${fmtNum(a.paid)}</td>
+                <td class="text-right">${fmtNum(a.trials)}</td>
+                <td class="text-right font-semibold">${fmtNum(a.total)}</td>
+                <td class="text-right">${fmtMoney(a.revenue)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </section>` : ''}
+      <section class="card">
+        ${data.items.length ? `
+          <div class="text-xs text-ink-400 mb-2">${fmtNum(offset + 1)}–${fmtNum(Math.min(data.total, offset + data.items.length))} of ${fmtNum(data.total)}</div>
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead><tr>
+                <th>Started</th><th>User</th>${appHead}<th>Start</th><th>Product</th><th>Country</th><th class="text-right">Amount</th><th>Now</th><th class="text-right">Renewals</th>
+              </tr></thead>
+              <tbody>
+                ${data.items.map((s) => `<tr ${openUserAttr(s.app_user_id, s.app_id)}>
+                  <td class="text-ink-400">${fmtRel(s.event_timestamp_ms)}</td>
+                  <td class="font-mono text-xs">${escapeHtml(truncate(s.app_user_id, 24))}</td>
+                  ${showAppCol() ? `<td>${escapeHtml(appLabel(s.app_id))}</td>` : ''}
+                  <td>${s.started_as === 'trial'
+                    ? `<span class="badge badge-info">Trial</span>${s.trial_converted ? ' <span class="badge badge-ok">Converted</span>' : ''}`
+                    : '<span class="badge badge-ok">Paid</span>'}</td>
+                  <td>${escapeHtml(s.product_id || '—')}</td>
+                  <td>${flag(s.country_code)} ${escapeHtml(s.country_code || '—')}</td>
+                  <td class="text-right font-semibold">${fmtPriceRow(s)}</td>
+                  <td>${statusBadge(s.status || '—')}</td>
+                  <td class="text-right">${fmtNum(s.renewals_count || 0)}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+          ${pagerHtml('new', { total: data.total, offset, limit })}
+        ` : emptyState('No first-time subscribers in this range')}
+      </section>
+    `;
+
+    $$('[data-new-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => setNewQuery({ preset: btn.dataset.newPreset, kind, q: search }));
+    });
+    $$('[data-new-kind]').forEach((btn) => {
+      btn.addEventListener('click', () => setNewQuery({ preset, kind: btn.dataset.newKind, q: search }));
+    });
+    $('#new-q')?.addEventListener('input', debounce((e) => {
+      setNewQuery({ preset, kind, q: e.target.value.trim() });
+    }, 300));
+    $('#new-prev')?.addEventListener('click', () => { offset = Math.max(0, offset - limit); load(); });
+    $('#new-next')?.addEventListener('click', () => { offset += limit; load(); });
+    $('#csv-new')?.addEventListener('click', async () => {
+      const exportQuery = new URLSearchParams({ preset, kind, limit: '1000', offset: '0' });
+      if (search) exportQuery.set('q', search);
+      const all = await api(`/new-subscribers?${exportQuery}`);
+      downloadCsv(
+        `new-subscribers-${all.range.from}-${all.range.to}.csv`,
+        ['started', 'app', 'user', 'start', 'converted', 'product', 'country', 'amount_usd', 'status', 'renewals'],
+        all.items.map((s) => [
+          new Date(s.event_timestamp_ms).toISOString(),
+          appLabel(s.app_id),
+          s.app_user_id,
+          s.started_as,
+          s.trial_converted ? 'yes' : '',
+          s.product_id,
+          s.country_code,
+          s.price_usd,
+          s.status,
+          s.renewals_count || 0,
+        ]),
+      );
+    });
+    if (data.series.length && $('#newSeries')) {
+      charts.newSeries = new Chart($('#newSeries'), {
+        type: 'bar',
+        data: {
+          labels: data.series.map((d) => (d.date.length > 7 ? d.date.slice(5) : d.date)),
+          datasets: [
+            { label: 'Paid', data: data.series.map((d) => d.paid), backgroundColor: '#34d399' },
+            { label: 'Trial', data: data.series.map((d) => d.trials), backgroundColor: '#60a5fa' },
+          ],
+        },
+        options: chartBaseOpts({ stacked: true }),
+      });
+    }
+  };
+
+  await load();
+}
+
 async function renderEvents() {
   setTitle('Events', 'All webhook events received from RevenueCat');
   let offset = 0;
@@ -2169,6 +2318,7 @@ async function renderInsights() {
 const routes = {
   overview:    renderOverview,
   subscribers: renderSubscribers,
+  new:         renderNewSubscribers,
   events:      renderEvents,
   renewals:    renderRenewals,
   churn:       renderChurn,

@@ -496,6 +496,46 @@ th.text-right { text-align: right; }
 [data-open-user], [data-open-event] { cursor: pointer; }
 td[data-open-user] { color: #d6ccff; }
 td[data-open-user]:hover { text-decoration: underline; }
+.range-btn.is-on {
+  background: rgba(124, 92, 255, 0.18);
+  border-color: rgba(124, 92, 255, 0.5);
+  color: #fff;
+}
+tr.is-selected td { background: rgba(124, 92, 255, 0.1); }
+.share {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+.share-bar {
+  width: 72px;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+.share-bar > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #7c5cff, #a78bfa);
+}
+input[type="date"] {
+  appearance: none;
+  background: #12151c;
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  outline: none;
+}
+input[type="date"]:focus {
+  border-color: rgba(139, 108, 255, 0.75);
+  box-shadow: 0 0 0 3px rgba(124, 92, 255, 0.18);
+}
+
 .pager {
   display: flex;
   align-items: center;

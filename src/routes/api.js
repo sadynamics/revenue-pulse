@@ -124,6 +124,18 @@ api.get('/daily-by-app', (req, res) => {
   res.json(analytics.dailyByApp(days, pickEnv(req)));
 });
 
+api.get('/revenue', (req, res) => {
+  const country = String(req.query.country || '').trim().toUpperCase().slice(0, 8);
+  res.json(analytics.revenueReport({
+    preset: req.query.preset,
+    from: req.query.from,
+    to: req.query.to,
+    appId: pickApp(req)?.id || null,
+    env: pickEnv(req),
+    country: country || null,
+  }));
+});
+
 api.get('/mrr-history', (req, res) => {
   const days = Math.min(365, Math.max(1, parseInt(req.query.days) || 30));
   const app = pickApp(req);

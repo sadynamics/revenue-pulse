@@ -412,6 +412,265 @@ export function storeBreakdown(appId = null, env = 'production') {
   `).all(...fA.params, ...fE.params).map(r => ({ ...r, gross_usd: Number(r.gross_usd.toFixed(2)) }));
 }
 
+const REVENUE_TYPES = `('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE')`;
+const money = (v) => Number((Number(v) || 0).toFixed(2));
+
+function utcDayStart(ms) {
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+}
+
+function isoDay(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function parseIsoDay(iso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return null;
+  const ms = Date.parse(`${iso}T00:00:00Z`);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Resolve an inclusive date window. `to` is the last day included;
+ * the returned `toExclusive` is the following midnight UTC.
+ */
+function resolveRange({ preset, from, to }) {
+  const todayStart = utcDayStart(Date.now());
+  const tomorrow = todayStart + DAY_MS;
+  const key = String(preset || '30d').toLowerCase();
+
+  if (key === 'custom') {
+    let start = parseIsoDay(from);
+    let end = parseIsoDay(to);
+    if (start == null || end == null) return resolveRange({ preset: '30d' });
+    if (end < start) [start, end] = [end, start];
+    const maxSpan = 1825 * DAY_MS;
+    if (end + DAY_MS - start > maxSpan) start = end + DAY_MS - maxSpan;
+    return { preset: 'custom', fromMs: start, toExclusive: end + DAY_MS };
+  }
+
+  if (key === 'ytd') {
+    const year = new Date(todayStart).getUTCFullYear();
+    return { preset: 'ytd', fromMs: Date.UTC(year, 0, 1), toExclusive: tomorrow };
+  }
+
+  if (key === 'all') {
+    const min = db.prepare(`
+      SELECT MIN(event_timestamp_ms) AS m FROM events WHERE event_timestamp_ms > 0
+    `).get().m;
+    const fromMs = min ? utcDayStart(min) : todayStart;
+    return { preset: 'all', fromMs, toExclusive: tomorrow };
+  }
+
+  const days = { '7d': 7, '30d': 30, '90d': 90, '365d': 365 }[key] || 30;
+  return { preset: days === 7 ? '7d' : days === 90 ? '90d' : days === 365 ? '365d' : '30d', fromMs: tomorrow - days * DAY_MS, toExclusive: tomorrow };
+}
+
+function bucketUnit(spanMs) {
+  const days = spanMs / DAY_MS;
+  if (days <= 62) return 'day';
+  if (days <= 200) return 'week';
+  return 'month';
+}
+
+function bucketStart(ms, unit, rangeStart) {
+  if (unit === 'day') return utcDayStart(ms);
+  if (unit === 'week') {
+    const idx = Math.floor((utcDayStart(ms) - rangeStart) / (7 * DAY_MS));
+    return rangeStart + Math.max(0, idx) * 7 * DAY_MS;
+  }
+  const d = new Date(ms);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+}
+
+function countryClause(country) {
+  if (!country) return { sql: '', params: [] };
+  if (country === '??') return { sql: ` AND (country_code IS NULL OR country_code = '')`, params: [] };
+  return { sql: ` AND country_code = ?`, params: [String(country).toUpperCase().slice(0, 8)] };
+}
+
+function sumWindow(fromMs, toExclusive, extraSql, extraParams) {
+  return db.prepare(`
+    SELECT
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS revenue,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS refunds,
+      COALESCE(SUM(CASE WHEN type = 'INITIAL_PURCHASE' THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS new_revenue,
+      COALESCE(SUM(CASE WHEN type = 'RENEWAL' THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS renewal_revenue,
+      COALESCE(SUM(CASE WHEN type = 'NON_RENEWING_PURCHASE' THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS onetime_revenue,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN 1 ELSE 0 END), 0) AS transactions,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN 1 ELSE 0 END), 0) AS refund_count
+    FROM events
+    WHERE event_timestamp_ms >= ? AND event_timestamp_ms < ? ${extraSql}
+  `).get(fromMs, toExclusive, ...extraParams);
+}
+
+function withShare(rows) {
+  const total = rows.reduce((sum, row) => sum + row.net, 0);
+  return rows.map((row) => ({
+    ...row,
+    share_pct: total ? Number(((row.net / total) * 100).toFixed(1)) : 0,
+  }));
+}
+
+/**
+ * Revenue for an arbitrary window, with the same window before it for comparison.
+ * App and country filters apply to the headline numbers. The app table ignores
+ * the app filter, and the country table ignores the country filter, so both
+ * breakdowns stay usable as drill-downs.
+ */
+export function revenueReport({ preset, from, to, appId = null, env = 'production', country = null } = {}) {
+  const range = resolveRange({ preset, from, to });
+  const span = range.toExclusive - range.fromMs;
+  const unit = bucketUnit(span);
+  const prevFrom = range.fromMs - span;
+  const prevTo = range.fromMs;
+
+  const fApp = appFilter(appId);
+  const fEnv = envFilter(env);
+  const fCountry = countryClause(country);
+  const scopedSql = `${fApp.sql}${fEnv.sql}${fCountry.sql}`;
+  const scopedParams = [...fApp.params, ...fEnv.params, ...fCountry.params];
+
+  const current = sumWindow(range.fromMs, range.toExclusive, scopedSql, scopedParams);
+  const previous = sumWindow(prevFrom, prevTo, scopedSql, scopedParams);
+  const net = money(current.revenue - current.refunds);
+  const prevNet = money(previous.revenue - previous.refunds);
+  const delta = prevNet !== 0 ? Number((((net - prevNet) / Math.abs(prevNet)) * 100).toFixed(1)) : null;
+
+  const dayRows = db.prepare(`
+    SELECT
+      CAST(event_timestamp_ms / 86400000 AS INTEGER) AS day,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS revenue,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS refunds
+    FROM events
+    WHERE event_timestamp_ms >= ? AND event_timestamp_ms < ? ${scopedSql}
+    GROUP BY day
+  `).all(range.fromMs, range.toExclusive, ...scopedParams);
+
+  const byBucket = new Map();
+  for (const row of dayRows) {
+    const start = bucketStart(row.day * DAY_MS, unit, range.fromMs);
+    const acc = byBucket.get(start) || { revenue: 0, refunds: 0 };
+    acc.revenue += row.revenue || 0;
+    acc.refunds += row.refunds || 0;
+    byBucket.set(start, acc);
+  }
+  const series = [];
+  if (unit === 'month') {
+    let cursor = Date.UTC(new Date(range.fromMs).getUTCFullYear(), new Date(range.fromMs).getUTCMonth(), 1);
+    while (cursor < range.toExclusive) {
+      const acc = byBucket.get(cursor) || { revenue: 0, refunds: 0 };
+      series.push({
+        date: isoDay(cursor).slice(0, 7),
+        revenue: money(acc.revenue),
+        refunds: money(acc.refunds),
+        net: money(acc.revenue - acc.refunds),
+      });
+      cursor = Date.UTC(new Date(cursor).getUTCFullYear(), new Date(cursor).getUTCMonth() + 1, 1);
+    }
+  } else {
+    const step = unit === 'week' ? 7 * DAY_MS : DAY_MS;
+    for (let cursor = range.fromMs; cursor < range.toExclusive; cursor += step) {
+      const acc = byBucket.get(cursor) || { revenue: 0, refunds: 0 };
+      series.push({
+        date: isoDay(cursor),
+        revenue: money(acc.revenue),
+        refunds: money(acc.refunds),
+        net: money(acc.revenue - acc.refunds),
+      });
+    }
+  }
+
+  const appNames = new Map(db.prepare(`SELECT id, name FROM apps`).all().map((a) => [a.id, a.name]));
+  const appRows = db.prepare(`
+    SELECT
+      COALESCE(app_id, '') AS app_id,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS revenue,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS refunds,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN 1 ELSE 0 END), 0) AS transactions
+    FROM events
+    WHERE event_timestamp_ms >= ? AND event_timestamp_ms < ? ${fEnv.sql}${fCountry.sql}
+    GROUP BY app_id
+  `).all(range.fromMs, range.toExclusive, ...fEnv.params, ...fCountry.params);
+  const byApp = withShare(appRows.map((row) => ({
+    app_id: row.app_id,
+    name: appNames.get(row.app_id) || row.app_id || 'Unknown',
+    revenue: money(row.revenue),
+    refunds: money(row.refunds),
+    net: money(row.revenue - row.refunds),
+    transactions: row.transactions || 0,
+  })).sort((a, b) => b.net - a.net));
+
+  const countryRows = db.prepare(`
+    SELECT
+      CASE WHEN country_code IS NULL OR country_code = '' THEN '??' ELSE country_code END AS country,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS revenue,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS refunds,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN 1 ELSE 0 END), 0) AS transactions
+    FROM events
+    WHERE event_timestamp_ms >= ? AND event_timestamp_ms < ? ${fApp.sql}${fEnv.sql}
+    GROUP BY country
+  `).all(range.fromMs, range.toExclusive, ...fApp.params, ...fEnv.params);
+  const byCountry = withShare(countryRows.map((row) => ({
+    country: row.country,
+    revenue: money(row.revenue),
+    refunds: money(row.refunds),
+    net: money(row.revenue - row.refunds),
+    transactions: row.transactions || 0,
+  })).sort((a, b) => b.net - a.net).slice(0, 40));
+
+  const productRows = db.prepare(`
+    SELECT
+      COALESCE(NULLIF(product_id, ''), '(none)') AS product_id,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN COALESCE(price_usd,0) ELSE 0 END), 0) AS revenue,
+      COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS refunds,
+      COALESCE(SUM(CASE WHEN type IN ${REVENUE_TYPES} THEN 1 ELSE 0 END), 0) AS transactions
+    FROM events
+    WHERE event_timestamp_ms >= ? AND event_timestamp_ms < ? ${scopedSql}
+    GROUP BY product_id
+  `).all(range.fromMs, range.toExclusive, ...scopedParams);
+  const byProduct = withShare(productRows.map((row) => ({
+    product_id: row.product_id,
+    revenue: money(row.revenue),
+    refunds: money(row.refunds),
+    net: money(row.revenue - row.refunds),
+    transactions: row.transactions || 0,
+  })).sort((a, b) => b.net - a.net).slice(0, 30));
+
+  return {
+    preset: range.preset,
+    bucket: unit,
+    range: {
+      from: isoDay(range.fromMs),
+      to: isoDay(range.toExclusive - DAY_MS),
+      days: Math.round(span / DAY_MS),
+    },
+    previous: {
+      from: isoDay(prevFrom),
+      to: isoDay(prevTo - DAY_MS),
+      revenue: money(previous.revenue),
+      refunds: money(previous.refunds),
+      net: prevNet,
+    },
+    totals: {
+      revenue: money(current.revenue),
+      refunds: money(current.refunds),
+      net,
+      transactions: current.transactions || 0,
+      refund_count: current.refund_count || 0,
+      new_revenue: money(current.new_revenue),
+      renewal_revenue: money(current.renewal_revenue),
+      onetime_revenue: money(current.onetime_revenue),
+      delta_pct: delta,
+    },
+    series,
+    by_app: byApp,
+    by_country: byCountry,
+    by_product: byProduct,
+    filters: { app_id: appId || null, country: country || null, env: normalizeEnv(env) },
+  };
+}
+
 export function upcomingRenewals(hours = 168, appId = null, env = 'production') {
   const now = Date.now();
   const until = now + hours * 60 * 60 * 1000;

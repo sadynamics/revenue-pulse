@@ -627,6 +627,219 @@ async function renderProducts() {
   });
 }
 
+function setRevenueQuery(next) {
+  const q = new URLSearchParams();
+  q.set('preset', next.preset || '30d');
+  if (next.preset === 'custom') {
+    if (next.from) q.set('from', next.from);
+    if (next.to) q.set('to', next.to);
+  }
+  if (next.country) q.set('country', next.country);
+  const hash = `#revenue?${q}`;
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+function shareCell(pct) {
+  const width = Math.max(0, Math.min(100, Number(pct) || 0));
+  return `<div class="share"><span class="share-bar"><span style="width:${width}%"></span></span><span>${fmtPct(pct, 1)}</span></div>`;
+}
+
+function revenueMix(t) {
+  const gross = (t.new_revenue || 0) + (t.renewal_revenue || 0) + (t.onetime_revenue || 0);
+  if (!gross) return 'No charges in this range';
+  const pct = (n) => Math.round((n / gross) * 100);
+  return `${pct(t.renewal_revenue)}% renewals · ${pct(t.new_revenue)}% new · ${pct(t.onetime_revenue)}% one-time`;
+}
+
+async function renderRevenue() {
+  const q = new URLSearchParams((location.hash.split('?')[1]) || '');
+  const preset = q.get('preset') || localStorage.getItem('rp.rev.preset') || '30d';
+  const from = q.get('from') || localStorage.getItem('rp.rev.from') || '';
+  const to = q.get('to') || localStorage.getItem('rp.rev.to') || '';
+  const country = (q.get('country') || '').toUpperCase();
+  localStorage.setItem('rp.rev.preset', preset);
+  if (from) localStorage.setItem('rp.rev.from', from);
+  if (to) localStorage.setItem('rp.rev.to', to);
+
+  const params = new URLSearchParams({ preset });
+  if (preset === 'custom' && from && to) {
+    params.set('from', from);
+    params.set('to', to);
+  }
+  if (country) params.set('country', country);
+  const data = await api(`/revenue?${params}`);
+  const t = data.totals;
+  const presets = [
+    ['7d', '7 days'],
+    ['30d', '30 days'],
+    ['90d', '90 days'],
+    ['365d', '12 months'],
+    ['ytd', 'Year to date'],
+    ['all', 'All time'],
+  ];
+
+  setTitle('Revenue', `${data.range.from} → ${data.range.to} · ${data.range.days} days · vs ${data.previous.from} → ${data.previous.to}`);
+
+  $('#page').innerHTML = `
+    <section class="card">
+      <div class="flex flex-wrap items-center gap-2">
+        ${presets.map(([id, label]) => `
+          <button type="button" class="btn-ghost range-btn ${data.preset === id ? 'is-on' : ''}" data-preset="${id}">${label}</button>
+        `).join('')}
+        <input id="rev-from" type="date" value="${data.preset === 'custom' ? data.range.from : from}" aria-label="From" />
+        <input id="rev-to" type="date" value="${data.preset === 'custom' ? data.range.to : to}" aria-label="To" />
+        <button id="rev-apply" class="btn-ghost" type="button">Apply range</button>
+      </div>
+      <div class="text-xs text-ink-400 mt-3 flex flex-wrap gap-2">
+        <span>${escapeHtml(currentAppLabel())}</span>
+        ${country ? `<button type="button" class="badge badge-info" id="rev-clear-country">${flag(country)} ${escapeHtml(country)} · clear</button>` : '<span>All countries</span>'}
+        <span>· ${escapeHtml(revenueMix(t))}</span>
+      </div>
+    </section>
+
+    <section class="grid grid-cols-2 md:grid-cols-4 gap-4">
+      ${kpiCard('Net revenue', fmtMoney(t.net), t.delta_pct)}
+      ${kpiCard('Gross', fmtMoney(t.revenue))}
+      ${kpiCard('Refunds', fmtMoney(t.refunds))}
+      ${kpiCard('Charges', fmtNum(t.transactions))}
+    </section>
+
+    <section class="card">
+      <div class="flex items-center justify-between mb-3 gap-3 flex-wrap">
+        <h3 class="font-semibold">Net revenue</h3>
+        <span class="text-xs text-ink-400">${data.bucket === 'day' ? 'Daily' : data.bucket === 'week' ? 'Weekly' : 'Monthly'}</span>
+      </div>
+      <div class="h-72"><canvas id="revSeries"></canvas></div>
+    </section>
+
+    <section class="grid grid-cols-1 xl:grid-cols-2 gap-6">
+      <div class="card">
+        <h3 class="font-semibold mb-1">By application</h3>
+        <div class="text-xs text-ink-400 mb-3">Click a row to filter the dashboard to that app.</div>
+        <div class="h-64 mb-4"><canvas id="revApps"></canvas></div>
+        <table class="table" id="rev-apps">
+          <thead><tr><th>App</th><th class="text-right">Charges</th><th class="text-right">Net</th><th class="text-right">Share</th></tr></thead>
+          <tbody>
+            ${data.by_app.map(a => `
+              <tr data-rev-app="${escapeHtml(a.app_id)}" class="${STATE.appId === a.app_id ? 'is-selected' : ''}">
+                <td class="font-medium">${escapeHtml(a.name)}</td>
+                <td class="text-right">${fmtNum(a.transactions)}</td>
+                <td class="text-right font-semibold">${fmtMoney(a.net)}</td>
+                <td>${shareCell(a.share_pct)}</td>
+              </tr>`).join('') || `<tr><td colspan="4">${emptyState('No app revenue')}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3 class="font-semibold mb-1">By country</h3>
+        <div class="text-xs text-ink-400 mb-3">Click a country to focus this range. Click it again to clear.</div>
+        <div class="h-64 mb-4"><canvas id="revCountries"></canvas></div>
+        <table class="table" id="rev-countries">
+          <thead><tr><th>Country</th><th class="text-right">Charges</th><th class="text-right">Net</th><th class="text-right">Share</th></tr></thead>
+          <tbody>
+            ${data.by_country.map(c => `
+              <tr data-rev-country="${escapeHtml(c.country)}" class="${country === c.country ? 'is-selected' : ''}">
+                <td>${flag(c.country)} ${escapeHtml(c.country)}</td>
+                <td class="text-right">${fmtNum(c.transactions)}</td>
+                <td class="text-right font-semibold">${fmtMoney(c.net)}</td>
+                <td>${shareCell(c.share_pct)}</td>
+              </tr>`).join('') || `<tr><td colspan="4">${emptyState('No country revenue')}</td></tr>`}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 class="font-semibold mb-3">By product</h3>
+      <table class="table">
+        <thead><tr><th>Product</th><th class="text-right">Charges</th><th class="text-right">Gross</th><th class="text-right">Refunds</th><th class="text-right">Net</th><th class="text-right">Share</th></tr></thead>
+        <tbody>
+          ${data.by_product.map(p => `
+            <tr>
+              <td class="font-medium">${escapeHtml(p.product_id)}</td>
+              <td class="text-right">${fmtNum(p.transactions)}</td>
+              <td class="text-right">${fmtMoney(p.revenue)}</td>
+              <td class="text-right">${fmtMoney(p.refunds)}</td>
+              <td class="text-right font-semibold">${fmtMoney(p.net)}</td>
+              <td>${shareCell(p.share_pct)}</td>
+            </tr>`).join('') || `<tr><td colspan="6">${emptyState('No product revenue')}</td></tr>`}
+        </tbody>
+      </table>
+    </section>
+  `;
+
+  const queryState = { preset: data.preset, from: data.range.from, to: data.range.to, country };
+  $$('[data-preset]').forEach((btn) => {
+    btn.addEventListener('click', () => setRevenueQuery({ ...queryState, preset: btn.dataset.preset, country }));
+  });
+  $('#rev-apply').addEventListener('click', () => {
+    const nextFrom = $('#rev-from').value;
+    const nextTo = $('#rev-to').value;
+    if (!nextFrom || !nextTo) return;
+    setRevenueQuery({ preset: 'custom', from: nextFrom, to: nextTo, country });
+  });
+  $('#rev-clear-country')?.addEventListener('click', () => setRevenueQuery({ ...queryState, country: '' }));
+  $('#rev-countries')?.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-rev-country]');
+    if (!row) return;
+    const next = row.dataset.revCountry === country ? '' : row.dataset.revCountry;
+    setRevenueQuery({ ...queryState, country: next });
+  });
+  $('#rev-apps')?.addEventListener('click', (e) => {
+    const row = e.target.closest('[data-rev-app]');
+    const sel = $('#app-select');
+    if (!row || !sel) return;
+    const id = row.dataset.revApp || '';
+    const exists = [...sel.options].some((o) => o.value === id);
+    if (id && !exists) return;
+    sel.value = sel.value === id ? '' : id;
+    sel.dispatchEvent(new Event('change'));
+  });
+
+  const labels = data.series.map((s) => (data.bucket === 'month' || data.series.length <= 16 ? s.date : s.date.slice(5)));
+  charts.revSeries = new Chart($('#revSeries'), {
+    type: data.bucket === 'day' ? 'line' : 'bar',
+    data: {
+      labels,
+      datasets: [{
+        label: 'Net',
+        data: data.series.map((s) => s.net),
+        borderColor: '#7c5cff',
+        backgroundColor: data.bucket === 'day' ? 'rgba(124,92,255,.16)' : '#7c5cff',
+        fill: data.bucket === 'day',
+        tension: 0.3,
+        pointRadius: 0,
+        borderWidth: 2,
+      }],
+    },
+    options: {
+      ...chartBaseOpts(),
+      plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => fmtMoney(c.raw) } } },
+    },
+  });
+
+  const topCountries = data.by_country.slice(0, 12);
+  charts.revCountries = new Chart($('#revCountries'), {
+    type: 'bar',
+    data: {
+      labels: topCountries.map((c) => c.country),
+      datasets: [{ label: 'Net', data: topCountries.map((c) => c.net), backgroundColor: '#34d399' }],
+    },
+    options: { ...chartBaseOpts(), indexAxis: 'y', plugins: { legend: { display: false } } },
+  });
+
+  const topApps = data.by_app.slice(0, 8);
+  charts.revApps = new Chart($('#revApps'), {
+    type: 'doughnut',
+    data: {
+      labels: topApps.map((a) => a.name),
+      datasets: [{ data: topApps.map((a) => Math.max(0, a.net)), backgroundColor: PALETTE, borderWidth: 3, borderColor: '#10131a' }],
+    },
+    options: { plugins: { legend: { position: 'bottom' } }, cutout: '62%' },
+  });
+}
+
 async function renderGeography() {
   setTitle('Geography', 'Where your subscribers live');
   const countries = await api('/countries');
@@ -1618,6 +1831,7 @@ const routes = {
   renewals:    renderRenewals,
   churn:       renderChurn,
   products:    renderProducts,
+  revenue:     renderRevenue,
   geography:   renderGeography,
   debug:       renderDebug,
 };

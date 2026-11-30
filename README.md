@@ -372,7 +372,7 @@ Her ingest edilen event için telefonuna anlık push gelir; ek olarak günlük g
 | `NOTIFY_EVENT_TYPES` | sensible default | Hangi event tipleri push'lansın (virgül ayraçlı, `*` = hepsi) |
 | `NOTIFY_MAX_EVENT_AGE_MINUTES` | `60` | Bu dakikadan eski event'ler push'lanmaz (backfill kalkanı) |
 | `NOTIFY_INCLUDE_SANDBOX` | `true` | Sandbox event'leri de gelsin mi |
-| `NOTIFY_SHOW_DAILY_TOTAL` | `true` | Her push'ta bütün uygulamaların günlük ve toplam net kazancı |
+| `NOTIFY_SHOW_DAILY_TOTAL` | `true` | Today o uygulamanın bugünü, Total bütün uygulamaların bugünü |
 | `NOTIFY_DAILY_DIGEST_ENABLED` | `true` | Günlük özet aktif mi |
 | `NOTIFY_DAILY_DIGEST_UTC_HOUR` | `6` | Hangi UTC saatinde gönderilsin (0–23) |
 | `TELEGRAM_QUEUE_GAP_MS` | `350` | Mesajlar arası min boşluk (Telegram rate-limit) |

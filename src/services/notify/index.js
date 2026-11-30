@@ -98,14 +98,6 @@ const earliestStmt = db.prepare(`
   ORDER BY event_timestamp_ms ASC, id ASC
   LIMIT 1
 `);
-const lifetimeNetAllStmt = db.prepare(`
-  SELECT
-    COALESCE(SUM(CASE WHEN type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE') THEN COALESCE(price_usd,0) ELSE 0 END), 0)
-    - COALESCE(SUM(CASE WHEN type = 'REFUND' THEN ABS(COALESCE(price_usd,0)) ELSE 0 END), 0) AS net
-  FROM events
-  WHERE environment = ?
-`);
-
 function userSinceMs(event) {
   if (!event?.app_user_id) return null;
   try {
@@ -128,20 +120,10 @@ function customerHistory(event) {
   }
 }
 
-function todayNetUsdFor(env) {
+function todayNetUsdFor(appId, env) {
   try {
-    const row = analytics.daily(1, null, env)[0];
+    const row = analytics.daily(1, appId || null, env)[0];
     return row ? row.net_revenue : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function lifetimeNetUsdFor(env) {
-  try {
-    const environment = env === 'sandbox' ? 'SANDBOX' : 'PRODUCTION';
-    const row = lifetimeNetAllStmt.get(environment);
-    return row ? row.net : 0;
   } catch {
     return 0;
   }
@@ -157,8 +139,8 @@ async function handleIngestedEvent({ event }) {
   const text = formatEventMessage({
     event,
     app,
-    dailyTotalUsd: showTotal ? todayNetUsdFor(eventEnv) : null,
-    lifetimeTotalUsd: showTotal ? lifetimeNetUsdFor(eventEnv) : null,
+    dailyTotalUsd: showTotal ? todayNetUsdFor(event.app_id, eventEnv) : null,
+    allAppsDailyUsd: showTotal ? todayNetUsdFor(null, eventEnv) : null,
     userSinceMs: userSinceMs(event),
     history: customerHistory(event),
   });

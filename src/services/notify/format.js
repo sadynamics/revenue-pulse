@@ -239,7 +239,7 @@ function historyWhen(event) {
 }
 
 /**
- * Alert line stays as before (price, badge, today, all-time net). Under it,
+ * Alert line stays as before (price, badge, this app's today, all apps' today). Under it,
  * the customer's own timeline, newest first:
  *
  *   Renewed monthly
@@ -251,7 +251,7 @@ export function formatEventMessage({
   event,
   app,
   dailyTotalUsd = null,
-  lifetimeTotalUsd = null,
+  allAppsDailyUsd = null,
   userSinceMs = null,
   history = [],
 }) {
@@ -295,10 +295,10 @@ export function formatEventMessage({
   else if (event.expiration_reason) lines.push(`💬 <i>${escapeHtml(event.expiration_reason)}</i>`);
   if (bundle && bundle !== '—') lines.push(`<i>${escapeHtml(bundle)}</i>`);
 
-  if (dailyTotalUsd != null || lifetimeTotalUsd != null) {
+  if (dailyTotalUsd != null || allAppsDailyUsd != null) {
     lines.push('');
     if (dailyTotalUsd != null) lines.push(`<i>Today: ${escapeHtml(formatUsd(dailyTotalUsd))} net</i>`);
-    if (lifetimeTotalUsd != null) lines.push(`<i>Total: ${escapeHtml(formatUsd(lifetimeTotalUsd))} net</i>`);
+    if (allAppsDailyUsd != null) lines.push(`<i>Total: ${escapeHtml(formatUsd(allAppsDailyUsd))} net</i>`);
   }
 
   const timeline = Array.isArray(history) ? history : [];

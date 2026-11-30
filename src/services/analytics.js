@@ -774,11 +774,22 @@ function presentMove(raw) {
   const summed = money(out.opening + out.new + out.reactivation + out.expansion - out.contraction - out.churn);
   const drift = money(out.closing - summed);
   if (drift > 0) {
-    const key = ['expansion', 'new', 'reactivation'].find((name) => out[name] > 0) || 'expansion';
-    out[key] = money(out[key] + drift);
+    const plus = ['expansion', 'new', 'reactivation'].find((name) => out[name] > 0);
+    if (plus) out[plus] = money(out[plus] + drift);
+    else {
+      const minus = ['churn', 'contraction'].find((name) => out[name] > 0);
+      if (minus) out[minus] = money(out[minus] - drift);
+      else out.opening = money(out.opening + drift);
+    }
   } else if (drift < 0) {
-    const key = ['churn', 'contraction'].find((name) => out[name] > 0) || 'contraction';
-    out[key] = money(out[key] - drift);
+    const minus = ['churn', 'contraction'].find((name) => out[name] > 0);
+    if (minus) out[minus] = money(out[minus] - drift);
+    else {
+      const plus = ['opening', 'new', 'reactivation', 'expansion']
+        .filter((name) => out[name] > 0)
+        .sort((a, b) => out[b] - out[a])[0];
+      if (plus) out[plus] = money(out[plus] + drift);
+    }
   }
   out.net = money(out.closing - out.opening);
   return out;

@@ -97,36 +97,48 @@ const STATE = {
   apps: [],
 };
 
-/** Append app_id and env filters to a URL path. */
-function withFilters(path) {
+/**
+ * Append app_id and env filters to a URL path.
+ * Pass { appId: '' } to force an all-apps lookup instead of the selector.
+ */
+function withFilters(path, override = {}) {
   const params = [];
-  if (STATE.appId) params.push(`app_id=${encodeURIComponent(STATE.appId)}`);
-  // 'production' is the server default — no need to send it explicitly, but
-  // we do anyway so the URL is self-documenting and SSR caches don't confuse
-  // requests with implicit defaults.
-  if (STATE.env) params.push(`env=${encodeURIComponent(STATE.env)}`);
+  const appId = Object.prototype.hasOwnProperty.call(override, 'appId') ? override.appId : STATE.appId;
+  if (appId) params.push(`app_id=${encodeURIComponent(appId)}`);
+  const env = override.env || STATE.env;
+  if (env) params.push(`env=${encodeURIComponent(env)}`);
   if (!params.length) return path;
   const sep = path.includes('?') ? '&' : '?';
   return `${path}${sep}${params.join('&')}`;
 }
 
+async function readApiError(r) {
+  try {
+    const j = await r.json();
+    return j.message || j.error || `Request failed (${r.status})`;
+  } catch {
+    return `Request failed (${r.status})`;
+  }
+}
+
 // API helpers
-async function api(path) {
-  const r = await fetch('/api' + withFilters(path));
-  if (!r.ok) throw new Error(`API ${path} → ${r.status}`);
+async function api(path, override) {
+  const r = await fetch('/api' + withFilters(path, override));
+  if (!r.ok) throw new Error(await readApiError(r));
   return r.json();
 }
 
 /** POST helper that includes app_id + env in both query and body. */
-async function apiPost(path, body = {}) {
+async function apiPost(path, body = {}, override = {}) {
+  const appId = Object.prototype.hasOwnProperty.call(override, 'appId') ? override.appId : STATE.appId;
   const finalBody = (body && typeof body === 'object' && !Array.isArray(body))
     ? {
-        ...(STATE.appId ? { app_id: STATE.appId } : {}),
+        ...(appId ? { app_id: appId } : {}),
         ...(STATE.env ? { env: STATE.env } : {}),
         ...body,
       }
     : body;
-  const r = await fetch('/api' + withFilters(path), {
+  const r = await fetch('/api' + withFilters(path, override), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(finalBody),
@@ -305,10 +317,10 @@ async function renderOverview() {
         <h3 class="font-semibold mb-3">Upcoming renewals (7d)</h3>
           <div class="scroll-pane space-y-1">
           ${s.upcoming_renewals.length ? s.upcoming_renewals.map(r => `
-            <div class="renewal-row" onclick="location.hash='#subscribers?u=${encodeURIComponent(r.app_user_id)}'">
+            <div class="renewal-row" ${openUserAttr(r.app_user_id, r.app_id)}>
               <div class="min-w-0">
-                <div class="text-sm font-medium truncate">${r.app_user_id}</div>
-                <div class="text-xs text-ink-400">${r.current_product_id} · ${r.period_type || ''}</div>
+                <div class="text-sm font-medium truncate">${escapeHtml(r.app_user_id)}</div>
+                <div class="text-xs text-ink-400">${escapeHtml(r.current_product_id || '—')} · ${escapeHtml(r.period_type || '')}${showAppCol() ? ` · ${escapeHtml(appLabel(r.app_id))}` : ''}</div>
               </div>
               <div class="text-right shrink-0 ml-2">
                 <div class="text-sm font-semibold">${fmtMoney(r.current_price_usd)}</div>
@@ -324,18 +336,19 @@ async function renderOverview() {
       <h3 class="font-semibold mb-3">Top subscribers by LTV</h3>
       <table class="table">
         <thead><tr>
-          <th>User</th><th>Product</th><th>Status</th><th>Country</th><th>Renewals</th><th class="text-right">LTV</th>
+          <th>User</th>${showAppCol() ? '<th>App</th>' : ''}<th>Product</th><th>Status</th><th>Country</th><th>Renewals</th><th class="text-right">LTV</th>
         </tr></thead>
         <tbody>
           ${s.top_subscribers.map(u => `
-            <tr class="cursor-pointer" onclick="location.hash='#subscribers?u=${encodeURIComponent(u.app_user_id)}'">
-              <td class="font-mono text-xs">${truncate(u.app_user_id, 22)}</td>
-              <td>${u.current_product_id || '—'}</td>
+            <tr ${openUserAttr(u.app_user_id, u.app_id)}>
+              <td class="font-mono text-xs">${escapeHtml(truncate(u.app_user_id, 22))}</td>
+              ${showAppCol() ? `<td>${escapeHtml(appLabel(u.app_id))}</td>` : ''}
+              <td>${escapeHtml(u.current_product_id || '—')}</td>
               <td>${statusBadge(u.status)}</td>
-              <td>${u.country_code || '—'}</td>
+              <td>${escapeHtml(u.country_code || '—')}</td>
               <td>${u.renewals_count}</td>
               <td class="text-right font-semibold">${fmtMoney(u.ltv_usd)}</td>
-            </tr>`).join('') || `<tr><td colspan="6">${emptyState('No subscribers')}</td></tr>`}
+            </tr>`).join('') || `<tr><td colspan="${showAppCol() ? 7 : 6}">${emptyState('No subscribers')}</td></tr>`}
         </tbody>
       </table>
     </section>
@@ -349,11 +362,13 @@ async function renderOverview() {
 
 async function renderSubscribers() {
   setTitle('Subscribers', 'All users and their subscription lifecycle');
+  let offset = 0;
+  const limit = 50;
 
   $('#page').innerHTML = `
     <section class="card">
       <div class="flex flex-wrap gap-3 items-center mb-4">
-        <input id="sub-q" type="search" placeholder="Search app_user_id…" class="flex-1 min-w-64" />
+        <input id="sub-q" type="search" placeholder="Search user id…" class="flex-1 min-w-64" />
         <select id="sub-status">
           <option value="all">All statuses</option>
           <option value="active">Active</option>
@@ -364,24 +379,27 @@ async function renderSubscribers() {
         <button id="sub-refresh" class="btn-ghost" type="button">Refresh</button>
       </div>
       <div id="sub-table"></div>
+      <div id="sub-pager"></div>
     </section>
   `;
 
   const load = async () => {
     const q = $('#sub-q').value.trim();
     const status = $('#sub-status').value;
-    const data = await api(`/subscribers?limit=100&q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`);
+    const data = await api(`/subscribers?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}&status=${encodeURIComponent(status)}`);
     $('#sub-table').innerHTML = renderSubscribersTable(data);
+    $('#sub-pager').innerHTML = pagerHtml('sub', { total: data.total, offset, limit });
+    $('#sub-prev')?.addEventListener('click', () => { offset = Math.max(0, offset - limit); load(); });
+    $('#sub-next')?.addEventListener('click', () => { offset += limit; load(); });
   };
 
-  $('#sub-q').addEventListener('input', debounce(load, 250));
-  $('#sub-status').addEventListener('change', load);
+  $('#sub-q').addEventListener('input', debounce(() => { offset = 0; load(); }, 250));
+  $('#sub-status').addEventListener('change', () => { offset = 0; load(); });
   $('#sub-refresh').addEventListener('click', load);
   await load();
 
-  // Deep link — ?u=<id>
   const params = new URLSearchParams(location.hash.split('?')[1] || '');
-  if (params.get('u')) openSubscriber(params.get('u'));
+  if (params.get('u')) openSubscriber(params.get('u'), params.get('app') || '');
 }
 
 function renderSubscribersTable({ total, items }) {
@@ -390,17 +408,18 @@ function renderSubscribersTable({ total, items }) {
     <div class="text-xs text-ink-400 mb-2">${fmtNum(total)} subscribers</div>
     <table class="table">
       <thead><tr>
-        <th>User</th><th>Status</th><th>Product</th><th>Period</th><th>Country</th>
+        <th>User</th>${showAppCol() ? '<th>App</th>' : ''}<th>Status</th><th>Product</th><th>Period</th><th>Country</th>
         <th>Renewals</th><th class="text-right">LTV</th><th>Expires</th><th>Last event</th>
       </tr></thead>
       <tbody>
         ${items.map(s => `
-          <tr class="cursor-pointer" data-user="${s.app_user_id}">
-            <td class="font-mono text-xs">${truncate(s.app_user_id, 24)}</td>
+          <tr ${openUserAttr(s.app_user_id, s.app_id)}>
+            <td class="font-mono text-xs">${escapeHtml(truncate(s.app_user_id, 24))}</td>
+            ${showAppCol() ? `<td>${escapeHtml(appLabel(s.app_id))}</td>` : ''}
             <td>${statusBadge(s.status)}${s.will_renew === 0 ? ' <span class="badge badge-warn">won\'t renew</span>' : ''}</td>
-            <td>${s.current_product_id || '—'}</td>
-            <td>${s.period_type || '—'}</td>
-            <td>${s.country_code || '—'}</td>
+            <td>${escapeHtml(s.current_product_id || '—')}</td>
+            <td>${escapeHtml(s.period_type || '—')}</td>
+            <td>${escapeHtml(s.country_code || '—')}</td>
             <td>${s.renewals_count || 0}</td>
             <td class="text-right font-semibold">${fmtMoney(s.ltv_usd)}</td>
             <td class="text-ink-400">${fmtCountdown(s.expiration_ms)}</td>
@@ -413,10 +432,13 @@ function renderSubscribersTable({ total, items }) {
 
 async function renderEvents() {
   setTitle('Events', 'All webhook events received from RevenueCat');
+  let offset = 0;
+  const limit = 50;
 
   $('#page').innerHTML = `
     <section class="card">
       <div class="flex flex-wrap gap-3 items-center mb-4">
+        <input id="ev-q" type="search" placeholder="Search user id…" class="flex-1 min-w-64" />
         <select id="ev-type">
           <option value="all">All types</option>
           ${Object.keys(EVT_META).map(t => `<option value="${t}">${EVT_META[t].label} (${t})</option>`).join('')}
@@ -424,18 +446,27 @@ async function renderEvents() {
         <button id="ev-refresh" class="btn-ghost" type="button">Refresh</button>
       </div>
       <div id="ev-table"></div>
+      <div id="ev-pager"></div>
     </section>
   `;
 
   const load = async () => {
     const type = $('#ev-type').value;
-    const data = await api(`/events?limit=200&type=${encodeURIComponent(type)}`);
+    const q = $('#ev-q').value.trim();
+    const data = await api(`/events?limit=${limit}&offset=${offset}&type=${encodeURIComponent(type)}&q=${encodeURIComponent(q)}`);
     $('#ev-table').innerHTML = renderEventsTable(data);
+    $('#ev-pager').innerHTML = pagerHtml('ev', { total: data.total, offset, limit });
+    $('#ev-prev')?.addEventListener('click', () => { offset = Math.max(0, offset - limit); load(); });
+    $('#ev-next')?.addEventListener('click', () => { offset += limit; load(); });
   };
 
-  $('#ev-type').addEventListener('change', load);
+  $('#ev-q').addEventListener('input', debounce(() => { offset = 0; load(); }, 250));
+  $('#ev-type').addEventListener('change', () => { offset = 0; load(); });
   $('#ev-refresh').addEventListener('click', load);
   await load();
+
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  if (params.get('e')) openEvent(params.get('e'));
 }
 
 function renderEventsTable({ total, items }) {
@@ -444,18 +475,19 @@ function renderEventsTable({ total, items }) {
     <div class="text-xs text-ink-400 mb-2">${fmtNum(total)} events</div>
     <table class="table">
       <thead><tr>
-        <th>When</th><th>Type</th><th>User</th><th>Product</th><th>Period</th><th>Country</th><th>Store</th><th class="text-right">Amount</th>
+        <th>When</th><th>Type</th><th>User</th>${showAppCol() ? '<th>App</th>' : ''}<th>Product</th><th>Period</th><th>Country</th><th>Store</th><th class="text-right">Amount</th>
       </tr></thead>
       <tbody>
         ${items.map(e => `
-          <tr class="cursor-pointer" onclick="location.hash='#subscribers?u=${encodeURIComponent(e.app_user_id || '')}'">
+          <tr data-open-event="${e.id}" ${openUserAttr(e.app_user_id, e.app_id)}>
             <td class="text-ink-400">${fmtRel(e.event_timestamp_ms)}</td>
             <td>${evBadge(e.type)}</td>
-            <td class="font-mono text-xs">${truncate(e.app_user_id || '—', 18)}</td>
-            <td>${e.product_id || '—'}</td>
-            <td>${e.period_type || '—'}</td>
-            <td>${e.country_code || '—'}</td>
-            <td>${e.store || '—'}</td>
+            <td class="font-mono text-xs" ${openUserAttr(e.app_user_id, e.app_id)}>${escapeHtml(truncate(e.app_user_id || '—', 18))}</td>
+            ${showAppCol() ? `<td>${escapeHtml(appLabel(e.app_id))}</td>` : ''}
+            <td>${escapeHtml(e.product_id || '—')}</td>
+            <td>${escapeHtml(e.period_type || '—')}</td>
+            <td>${escapeHtml(e.country_code || '—')}</td>
+            <td>${escapeHtml(e.store || '—')}</td>
             <td class="text-right font-semibold">${fmtPriceRow(e)}</td>
           </tr>`).join('')}
       </tbody>
@@ -480,10 +512,10 @@ async function renderRenewals() {
         </tr></thead>
         <tbody>
           ${data.items.map(e => `
-            <tr class="cursor-pointer" onclick="location.hash='#subscribers?u=${encodeURIComponent(e.app_user_id || '')}'">
+            <tr data-open-event="${e.id}" ${openUserAttr(e.app_user_id, e.app_id)}>
               <td class="text-ink-400">${fmtRel(e.event_timestamp_ms)}</td>
-              <td class="font-mono text-xs">${truncate(e.app_user_id, 20)}</td>
-              <td>${e.product_id}</td>
+              <td class="font-mono text-xs" ${openUserAttr(e.app_user_id, e.app_id)}>${escapeHtml(truncate(e.app_user_id, 20))}</td>
+              <td>${escapeHtml(e.product_id || '—')}</td>
               <td>${e.period_type || '—'}</td>
               <td>${e.country_code || '—'}</td>
               <td>${e.store || '—'}</td>
@@ -941,22 +973,40 @@ function renderAppleStatusCard(statusData) {
 // SUBSCRIBER DETAIL
 // ============================================================
 
-async function openSubscriber(id) {
-  const [data, cfg] = await Promise.all([
-    api(`/subscribers/${encodeURIComponent(id)}`),
-    api('/config').catch(() => ({})),
-  ]);
-  const s = data.subscriber;
-  const canSync = !!cfg.appstore_api_configured;
-  const appleStatus = canSync
-    ? await api(`/subscribers/${encodeURIComponent(id)}/apple-status`).catch(err => ({ error: 'apple_status_failed', message: err.message }))
-    : null;
+function showDrawer(html) {
   $('#sub-modal').classList.remove('hidden');
-  $('#sub-modal-body').innerHTML = `
+  $('#sub-modal-body').innerHTML = html;
+}
+function closeDrawer() {
+  $('#sub-modal').classList.add('hidden');
+}
+function drawerLoading(label) {
+  return `<div class="page-loading"><span class="spinner"></span><span>${escapeHtml(label)}</span></div>`;
+}
+function drawerError(title, err) {
+  return `
+    <div class="flex items-center justify-between mb-4">
+      <h3 class="font-semibold">${escapeHtml(title)}</h3>
+      <button class="btn-ghost" type="button" data-close-drawer>Close</button>
+    </div>
+    <div class="card"><div class="text-red-400 font-medium mb-1">Could not open this record</div><div class="text-sm text-ink-400">${escapeHtml(err.message || 'Unknown error')}</div></div>`;
+}
+
+async function openSubscriber(id, appId) {
+  if (!id) return;
+  showDrawer(drawerLoading('Loading subscriber'));
+  const override = { appId: appId || STATE.appId || '' };
+  try {
+    const data = await api(`/subscribers/${encodeURIComponent(id)}`, override);
+    const s = data.subscriber;
+    if (!s) throw new Error('Subscriber not found');
+    const cfg = await api('/config', { appId: s.app_id }).catch(() => ({}));
+    const canSync = !!cfg.appstore_api_configured;
+    showDrawer(`
     <div class="flex items-start justify-between mb-6 gap-4">
       <div class="min-w-0">
-        <div class="text-xs uppercase tracking-wide text-ink-400 mb-1">Subscriber</div>
-        <div class="text-lg font-semibold font-mono break-all">${s.app_user_id}</div>
+        <div class="text-xs uppercase tracking-wide text-ink-400 mb-1">Subscriber · ${escapeHtml(appLabel(s.app_id))}</div>
+        <div class="text-lg font-semibold font-mono break-all">${escapeHtml(s.app_user_id)}</div>
         <div class="mt-2 flex flex-wrap gap-2">
           ${statusBadge(s.status)}
           ${s.will_renew ? '<span class="badge badge-ok">will renew</span>' : '<span class="badge badge-warn">won\'t renew</span>'}
@@ -964,18 +1014,17 @@ async function openSubscriber(id) {
           ${s.trial_converted ? '<span class="badge badge-ok">converted from trial</span>' : ''}
         </div>
       </div>
-      <div class="flex items-center gap-2 shrink-0">
+      <div class="flex items-center gap-2 shrink-0 flex-wrap justify-end">
         ${canSync
-          ? `<button id="sub-sync-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" title="Pull this user's full purchase history from the App Store Server API">Sync from App Store</button>`
+          ? `<button id="sub-sync-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" data-app-id="${escapeHtml(s.app_id)}" title="Pull this user's full purchase history from the App Store Server API">Sync from App Store</button>`
           : `<span class="text-xs text-ink-400" title="Set APPSTORE_ISSUER_ID, APPSTORE_KEY_ID, APPSTORE_PRIVATE_KEY[_PATH], APPSTORE_BUNDLE_ID to enable">App Store API not configured</span>`
         }
-        ${canSync ? `<button id="sub-status-refresh-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" title="Refresh live Apple status">Refresh Apple status</button>` : ''}
-        <button class="btn-ghost" type="button" onclick="document.getElementById('sub-modal').classList.add('hidden')">Close</button>
+        ${canSync ? `<button id="sub-status-refresh-btn" class="btn-ghost" type="button" data-id="${encodeURIComponent(s.app_user_id)}" data-app-id="${escapeHtml(s.app_id)}" title="Refresh live Apple status">Refresh Apple status</button>` : ''}
+        <button class="btn-ghost" type="button" data-close-drawer>Close</button>
       </div>
     </div>
     <div id="sub-sync-status" class="hidden mb-4 text-sm"></div>
-
-    ${canSync ? renderAppleStatusCard(appleStatus) : ''}
+    <div id="apple-status-slot">${canSync ? '<div class="text-xs text-ink-400 mb-4">Checking Apple…</div>' : ''}</div>
 
     <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
       ${kpiCard('LTV',          fmtMoney(s.ltv_usd))}
@@ -1004,7 +1053,7 @@ async function openSubscriber(id) {
                   : EVT_META[e.type]?.cls?.includes('warn') ? 'warning'
                   : EVT_META[e.type]?.cls?.includes('bad') ? 'danger' : 'info';
         return `
-          <div class="timeline-item ${sev}">
+          <div class="timeline-item ${sev}" data-open-event="${e.id}">
             <span class="timeline-dot"></span>
             <div class="flex items-center gap-2 flex-wrap">
               ${evBadge(e.type)}
@@ -1017,18 +1066,84 @@ async function openSubscriber(id) {
         `;
       }).join('') || emptyState('No events for this subscriber')}
     </div>
-  `;
+  `);
+    if (canSync) {
+      api(`/subscribers/${encodeURIComponent(s.app_user_id)}/apple-status`, { appId: s.app_id })
+        .then((status) => {
+          const slot = $('#apple-status-slot');
+          if (slot) slot.innerHTML = renderAppleStatusCard(status);
+        })
+        .catch((err) => {
+          const slot = $('#apple-status-slot');
+          if (slot) slot.innerHTML = `<div class="text-xs text-ink-400 mb-4">Apple status unavailable. ${escapeHtml(err.message)}</div>`;
+        });
+    }
+  } catch (err) {
+    showDrawer(drawerError('Subscriber', err));
+  }
+}
+
+async function openEvent(id, fallback = {}) {
+  if (!id) return;
+  showDrawer(drawerLoading('Loading event'));
+  try {
+    const e = await api(`/events/${encodeURIComponent(id)}`);
+    const raw = e.raw_json == null ? '' : (typeof e.raw_json === 'string' ? e.raw_json : JSON.stringify(e.raw_json, null, 2));
+    const fields = [
+      ['Type', EVT_META[e.type]?.label || e.type],
+      ['When', fmtDate(e.event_timestamp_ms)],
+      ['App', appLabel(e.app_id)],
+      ['User', e.app_user_id || '—'],
+      ['Product', e.product_id || '—'],
+      ['Period', e.period_type || '—'],
+      ['Amount', fmtPriceRow(e)],
+      ['Country', e.country_code || '—'],
+      ['Store', e.store || '—'],
+      ['Environment', e.environment || '—'],
+      ['Expires', fmtDate(e.expiration_at_ms)],
+      ['Transaction', e.transaction_id || '—'],
+      ['Original transaction', e.original_transaction_id || '—'],
+      ['Cancel reason', e.cancel_reason || '—'],
+      ['Expiration reason', e.expiration_reason || '—'],
+    ];
+    showDrawer(`
+      <div class="flex items-start justify-between mb-6 gap-4">
+        <div class="min-w-0">
+          <div class="text-xs uppercase tracking-wide text-ink-400 mb-1">Event</div>
+          <div class="flex items-center gap-2 flex-wrap">
+            ${evBadge(e.type)}
+            <span class="text-sm text-ink-300">${escapeHtml(fmtDate(e.event_timestamp_ms))}</span>
+          </div>
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          ${e.app_user_id ? `<button class="btn-ghost" type="button" ${openUserAttr(e.app_user_id, e.app_id)}>Open subscriber</button>` : ''}
+          <button class="btn-ghost" type="button" data-close-drawer>Close</button>
+        </div>
+      </div>
+      <div class="card mb-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+          ${fields.map(([k, v]) => `<div><span class="text-ink-400">${escapeHtml(k)}:</span> <span class="font-medium break-all">${escapeHtml(v)}</span></div>`).join('')}
+        </div>
+      </div>
+      ${raw ? `<details class="card"><summary class="cursor-pointer text-sm font-medium">Raw payload</summary><pre class="mt-3 text-xs overflow-x-auto">${escapeHtml(raw)}</pre></details>` : ''}
+    `);
+  } catch (err) {
+    if (fallback.user) {
+      openSubscriber(fallback.user, fallback.appId || '');
+      return;
+    }
+    showDrawer(drawerError('Event', err));
+  }
 }
 
 document.addEventListener('click', async (e) => {
-  const row = e.target.closest('tr[data-user]');
-  if (row) openSubscriber(row.dataset.user);
-
-  if (e.target.id === 'sub-modal') $('#sub-modal').classList.add('hidden');
+  if (e.target.closest('[data-close-drawer]')) { closeDrawer(); return; }
+  if (e.target.id === 'sub-modal') { closeDrawer(); return; }
 
   const syncBtn = e.target.closest('#sub-sync-btn');
   if (syncBtn) {
     const id = decodeURIComponent(syncBtn.dataset.id);
+    const appId = syncBtn.dataset.appId || '';
     const status = $('#sub-sync-status');
     syncBtn.disabled = true;
     syncBtn.textContent = 'Syncing…';
@@ -1036,37 +1151,55 @@ document.addEventListener('click', async (e) => {
     status.className = 'mb-4 text-sm text-ink-400';
     status.textContent = 'Pulling full transaction history from the App Store Server API…';
     try {
-      const r = await apiPost(`/subscribers/${encodeURIComponent(id)}/sync`, {});
+      const r = await apiPost(`/subscribers/${encodeURIComponent(id)}/sync`, {}, { appId });
       if (r.error) throw new Error(r.message || r.error);
       status.className = 'mb-4 text-sm text-emerald-400';
-      status.textContent = `✓ Synced — fetched ${r.fetched}, inserted ${r.inserted}, skipped ${r.skipped}${r.errors ? `, errors ${r.errors}` : ''}.`;
-      // Refresh modal after a short delay
-      setTimeout(() => openSubscriber(id), 600);
+      status.textContent = `Synced — fetched ${r.fetched}, inserted ${r.inserted}, skipped ${r.skipped}${r.errors ? `, errors ${r.errors}` : ''}.`;
+      setTimeout(() => openSubscriber(id, appId), 600);
     } catch (err) {
       status.className = 'mb-4 text-sm text-rose-400';
-      status.textContent = `✕ Sync failed: ${err.message}`;
+      status.textContent = `Sync failed: ${err.message}`;
       syncBtn.disabled = false;
       syncBtn.textContent = 'Sync from App Store';
     }
+    return;
   }
 
   const statusBtn = e.target.closest('#sub-status-refresh-btn');
   if (statusBtn) {
     const id = decodeURIComponent(statusBtn.dataset.id);
+    const appId = statusBtn.dataset.appId || '';
     statusBtn.disabled = true;
     const old = statusBtn.textContent;
     statusBtn.textContent = 'Refreshing…';
     try {
-      await openSubscriber(id);
+      await openSubscriber(id, appId);
     } finally {
-      statusBtn.disabled = false;
-      statusBtn.textContent = old || 'Refresh Apple status';
+      const again = $('#sub-status-refresh-btn');
+      if (again) {
+        again.disabled = false;
+        again.textContent = old || 'Refresh Apple status';
+      }
     }
+    return;
   }
+
+  const eventEl = e.target.closest('[data-open-event]');
+  const userEl = e.target.closest('[data-open-user]');
+  // A subscriber button nested in an event row should open the person, not the event.
+  if (userEl && eventEl && userEl !== eventEl) {
+    openSubscriber(userEl.dataset.openUser, userEl.dataset.appId);
+    return;
+  }
+  if (eventEl) {
+    openEvent(eventEl.dataset.openEvent, { user: eventEl.dataset.openUser, appId: eventEl.dataset.appId });
+    return;
+  }
+  if (userEl) openSubscriber(userEl.dataset.openUser, userEl.dataset.appId);
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') $('#sub-modal').classList.add('hidden');
+  if (e.key === 'Escape') closeDrawer();
 });
 
 // ============================================================
@@ -1244,6 +1377,29 @@ function escapeHtml(s) {
   }[ch]));
 }
 
+function showAppCol() {
+  return !STATE.appId && STATE.apps.length > 1;
+}
+function appLabel(id) {
+  if (!id) return '—';
+  const a = STATE.apps.find(x => x.id === id);
+  return a ? a.name : id;
+}
+function openUserAttr(id, appId) {
+  if (!id) return '';
+  return `data-open-user="${escapeHtml(id)}" data-app-id="${escapeHtml(appId || '')}"`;
+}
+function pagerHtml(prefix, { total, offset, limit }) {
+  const from = total ? offset + 1 : 0;
+  const to = Math.min(total, offset + limit);
+  return `
+    <div class="pager">
+      <span>${fmtNum(from)}–${fmtNum(to)} of ${fmtNum(total)}</span>
+      <button type="button" class="btn-ghost" id="${prefix}-prev" ${offset <= 0 ? 'disabled' : ''}>Previous</button>
+      <button type="button" class="btn-ghost" id="${prefix}-next" ${offset + limit >= total ? 'disabled' : ''}>Next</button>
+    </div>`;
+}
+
 function currentAppLabel() {
   if (!STATE.appId) return 'All apps';
   const a = STATE.apps.find(x => x.id === STATE.appId);
@@ -1381,7 +1537,7 @@ function renderNotifRow(n) {
                : n.severity === 'danger'  ? 'badge-bad' : 'badge-info';
   const label = EVT_META[n.type]?.label || n.type;
   return `
-    <div class="feed-row" ${n.app_user_id ? `onclick="location.hash='#subscribers?u=${encodeURIComponent(n.app_user_id)}'"` : ''}>
+    <div class="feed-row" ${n.event_id ? `data-open-event="${Number(n.event_id) || ''}"` : ''} ${openUserAttr(n.app_user_id, n.app_id)}>
       <span class="badge ${sevCls}">${label}</span>
       <div class="flex-1 min-w-0">
         <div class="text-sm truncate">${stripEmoji(n.title)}</div>

@@ -170,20 +170,32 @@ api.get('/subscribers', (req, res) => {
 });
 
 api.get('/subscribers/:id', (req, res) => {
-  const app = pickAppOrDefault(req);
-  if (!app) return res.status(400).json({ error: 'no_app_configured' });
+  const requestedId = pickApp(req)?.id || null;
+  const userId = req.params.id;
+  // The list is often "all apps". Looking the user up only in the default app
+  // 404s and the drawer never opens. Prefer the requested app, then any match.
+  let sub = requestedId
+    ? db.prepare('SELECT * FROM subscribers WHERE app_id = ? AND app_user_id = ?').get(requestedId, userId)
+    : null;
+  if (!sub) {
+    sub = db.prepare(
+      'SELECT * FROM subscribers WHERE app_user_id = ? ORDER BY last_event_ms DESC'
+    ).get(userId);
+  }
+  if (!sub) return res.status(404).json({ error: 'not_found' });
 
-  const sub = db.prepare(
-    'SELECT * FROM subscribers WHERE app_id = ? AND app_user_id = ?'
-  ).get(app.id, req.params.id);
-  if (!sub) return res.status(404).json({ error: 'not_found', app_id: app.id });
-
-  const events = db.prepare(`
+  const env = pickEnv(req);
+  const eventParams = [sub.app_id, sub.app_user_id];
+  let eventSql = `
     SELECT * FROM events
     WHERE app_id = ? AND app_user_id = ?
-    ORDER BY event_timestamp_ms DESC
-    LIMIT 200
-  `).all(app.id, req.params.id);
+  `;
+  if (env !== 'all') {
+    eventSql += ' AND environment = ?';
+    eventParams.push(env === 'sandbox' ? 'SANDBOX' : 'PRODUCTION');
+  }
+  eventSql += ' ORDER BY event_timestamp_ms DESC LIMIT 200';
+  const events = db.prepare(eventSql).all(...eventParams);
 
   res.json({ subscriber: sub, events });
 });
@@ -339,6 +351,7 @@ api.get('/events', (req, res) => {
   if (app) { where.push('app_id = @app_id'); params.app_id = app.id; }
   if (type && type !== 'all') { where.push('type = @type'); params.type = type; }
   if (product) { where.push('product_id = @product'); params.product = product; }
+  if (req.query.q) { where.push('app_user_id LIKE @q'); params.q = `%${req.query.q}%`; }
   if (env !== 'all') {
     where.push('environment = @env');
     params.env = env === 'sandbox' ? 'SANDBOX' : 'PRODUCTION';

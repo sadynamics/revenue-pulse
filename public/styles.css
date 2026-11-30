@@ -493,6 +493,21 @@ th.text-right { text-align: right; }
   color: var(--text-dim);
   font-size: 13px;
 }
+[data-open-user], [data-open-event] { cursor: pointer; }
+td[data-open-user] { color: #d6ccff; }
+td[data-open-user]:hover { text-decoration: underline; }
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 14px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.timeline-item[data-open-event]:hover { background: rgba(255, 255, 255, 0.03); border-radius: 10px; }
+
 .feed-row, .renewal-row {
   display: flex;
   align-items: center;

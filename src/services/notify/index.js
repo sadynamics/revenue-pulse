@@ -11,6 +11,7 @@
  */
 
 import { on } from '../bus.js';
+import { db } from '../db.js';
 import { getAppById, getApps } from '../apps.js';
 import * as analytics from '../analytics.js';
 import * as telegram from './telegram.js';
@@ -57,10 +58,6 @@ function readSandboxAllowed() {
   return /^(1|true|yes)$/i.test(process.env.NOTIFY_INCLUDE_SANDBOX || 'true');
 }
 
-function readShowDailyTotal() {
-  return /^(1|true|yes)$/i.test(process.env.NOTIFY_SHOW_DAILY_TOTAL || 'true');
-}
-
 function shouldNotify(event) {
   if (!event) return false;
 
@@ -78,12 +75,16 @@ function shouldNotify(event) {
   return true;
 }
 
-function todayNetUsdFor(appId, env) {
+const userSinceStmt = db.prepare(
+  'SELECT first_seen_ms FROM subscribers WHERE app_id = ? AND app_user_id = ?'
+);
+
+function userSinceMs(event) {
+  if (!event?.app_user_id) return null;
   try {
-    const row = analytics.daily(1, appId || null, env)[0];
-    return row ? row.net_revenue : 0;
+    return userSinceStmt.get(event.app_id || '', event.app_user_id)?.first_seen_ms || null;
   } catch {
-    return 0;
+    return null;
   }
 }
 
@@ -92,15 +93,7 @@ async function handleIngestedEvent({ event }) {
   if (!shouldNotify(event)) return;
 
   const app = getAppById(event.app_id);
-  const showTotal = readShowDailyTotal();
-  // Match the running total to the event's own environment so a sandbox event
-  // shows sandbox total (not contaminated with production), and vice versa.
-  const eventEnv = (event.environment || '').toUpperCase() === 'SANDBOX'
-    ? 'sandbox'
-    : 'production';
-  const dailyTotalUsd = showTotal ? todayNetUsdFor(event.app_id, eventEnv) : null;
-
-  const text = formatEventMessage({ event, app, dailyTotalUsd });
+  const text = formatEventMessage({ event, app, userSinceMs: userSinceMs(event) });
 
   // REFUND/BILLING are higher signal — make sure they ring even if user has
   // muted normal renewals at the OS level. We do this by NOT setting silent.

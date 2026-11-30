@@ -120,93 +120,137 @@ export function eventMeta(type) {
   return EVENT_META[type] || { emoji: '•', badge: type, severity: 'info', revenue: 'neutral' };
 }
 
-/** Short, anonymised user handle for the message body. */
-function shortUser(id) {
-  if (!id) return '—';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const PERIOD_LABELS = {
+  WEEKLY: 'weekly',
+  MONTHLY: 'monthly',
+  QUARTERLY: 'quarterly',
+  SEMI_ANNUAL: '6-month',
+  ANNUAL: 'yearly',
+  YEARLY: 'yearly',
+  LIFETIME: 'lifetime',
+  NORMAL: 'subscription',
+};
+
+/** "$RCA····46c3" — first 4 characters, then the last 4. */
+function maskUserId(id) {
   const s = String(id);
-  if (s.length <= 12) return s;
-  return `${s.slice(0, 8)}…${s.slice(-4)}`;
+  if (s.length <= 8) return s;
+  return `${s.slice(0, 4)}····${s.slice(-4)}`;
+}
+
+function monthYear(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+function monthDay(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  const day = `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}`;
+  const now = new Date();
+  if (d.getUTCFullYear() !== now.getUTCFullYear()) return `${day}, ${d.getUTCFullYear()}`;
+  return day;
+}
+
+function planName(event) {
+  const labeled = PERIOD_LABELS[event.period_type];
+  if (labeled) return labeled;
+  const tail = String(event.product_id || '').split('.').pop();
+  if (tail && tail.length <= 24) return tail.replace(/[_-]+/g, ' ');
+  return 'subscription';
+}
+
+/** "SEK 299.00" when the charge is in another currency, otherwise "$9.99". */
+function pricePhrase(event) {
+  const amount = Math.abs(Number(event.price) || 0);
+  const currency = (event.currency || '').toUpperCase();
+  const usd = Math.abs(Number(event.price_usd) || 0);
+  if (amount > 0 && currency && currency !== 'USD') {
+    const noDecimals = ['JPY', 'KRW', 'CLP', 'VND', 'IDR', 'ISK', 'HUF', 'PYG', 'XAF', 'XOF'].includes(currency);
+    const fmt = amount.toLocaleString('en-US', {
+      minimumFractionDigits: noDecimals ? 0 : 2,
+      maximumFractionDigits: noDecimals ? 0 : 2,
+    });
+    return `${currency} ${fmt}`;
+  }
+  if (usd > 0) return formatUsd(usd);
+  if (amount > 0) return formatUsd(amount);
+  return '';
+}
+
+function activityLine(event) {
+  const plan = planName(event);
+  const price = pricePhrase(event);
+  switch (event.type) {
+    case 'INITIAL_PURCHASE':
+      if (!price) return event.period_type === 'TRIAL' ? 'Started a free trial' : `Started a subscription of ${plan}`;
+      return `Started a subscription of ${plan} for ${price}`;
+    case 'RENEWAL':
+      return price ? `Renewed ${plan} for ${price}` : `Renewed ${plan}`;
+    case 'NON_RENEWING_PURCHASE':
+      return price ? `Purchased ${plan} for ${price}` : `Purchased ${plan}`;
+    case 'CANCELLATION':
+      return `Canceled ${plan}`;
+    case 'UNCANCELLATION':
+      return `Reactivated ${plan}`;
+    case 'EXPIRATION':
+      return `Expired ${plan}`;
+    case 'BILLING_ISSUE':
+      return `Billing issue on ${plan}`;
+    case 'SUBSCRIPTION_PAUSED':
+      return `Paused ${plan}`;
+    case 'REFUND':
+      return price ? `Refunded ${price}` : `Refunded ${plan}`;
+    case 'REFUND_REVERSED':
+      return price ? `Reversed a refund of ${price}` : 'Reversed a refund';
+    case 'PRODUCT_CHANGE':
+      return price ? `Changed to ${plan} for ${price}` : `Changed to ${plan}`;
+    case 'SUBSCRIPTION_EXTENDED':
+      return `Extended ${plan}`;
+    case 'PRICE_INCREASE_CONSENT':
+      return `Price increase on ${plan}`;
+    case 'TRANSFER':
+      return 'Family sharing update';
+    case 'TEST':
+      return 'Test notification';
+    default:
+      return eventMeta(event.type).badge;
+  }
 }
 
 /**
- * Build a Telegram-HTML message for a single ingested event.
+ * One Telegram message per event, laid out like the customer card:
  *
- * Output style (one event = one message), inspired by RevenueCat's mobile
- * transactions screen:
+ *   Tivimatu
+ *   user since Apr 2026
  *
- *   🇺🇸 <b>weekly-torq</b>  $9.99  · RENEWAL
- *   <i>Torq · App Store · 1h ago</i>
- *   👤 <code>abc123…0042</code>
- *   <i>com.acme.weekly</i>
+ *   App User ID
+ *   $RCA····46c3
+ *
+ *   Started a subscription of yearly for SEK 299.00
+ *   Apr 23 · App Store
  */
-export function formatEventMessage({ event, app, dailyTotalUsd = null }) {
-  const meta = eventMeta(event.type);
-  const flag = countryFlag(event.country_code);
-  const product = event.product_id || '—';
-  const appName = app?.name || event.app_id || '—';
-  const bundle = app?.bundle_id || '—';
-  const envIsSandbox = (event.environment || '').toUpperCase() === 'SANDBOX';
-
-  const isLoss = meta.revenue === 'loss';
-  // Prefer the USD-converted amount; if the FX rate is unknown for this
-  // currency the conversion returns null, in which case we show the LOCAL
-  // currency value instead so the user still sees the real number (and not
-  // a misleading "$0" or worse, an unconverted local figure rendered as USD).
-  let amountChunk = '';
-  if (event.price_usd != null && event.price_usd !== 0) {
-    const usd = formatUsd(isLoss ? -Math.abs(event.price_usd) : event.price_usd);
-    amountChunk = `<code>${escapeHtml(usd)}</code>`;
-    if (event.currency && event.currency !== 'USD' && event.price) {
-      const local = formatLocal(event.price, event.currency);
-      amountChunk += ` <i>(${escapeHtml(local)})</i>`;
-    }
-  } else if (event.price && event.currency) {
-    const local = formatLocal(
-      isLoss ? -Math.abs(event.price) : event.price,
-      event.currency
-    );
-    amountChunk = `<code>${escapeHtml(local)}</code>`;
-  }
-
-  const head = [
-    flag || '🌐',
-    `<b>${escapeHtml(product)}</b>`,
-    amountChunk,
-    `· ${meta.emoji} <b>${escapeHtml(meta.badge)}</b>`,
-  ]
-    .filter(Boolean)
-    .join(' ');
-
-  const subline = [
-    escapeHtml(appName),
-    'App Store',
-    timeAgo(event.event_timestamp_ms),
-    envIsSandbox ? 'SANDBOX' : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-
-  const lines = [head, `<i>${subline}</i>`];
+export function formatEventMessage({ event, app, userSinceMs = null }) {
+  const appName = app?.name || event.app_id || 'App';
+  const lines = [`<b>${escapeHtml(appName)}</b>`];
+  const since = userSinceMs ? monthYear(userSinceMs) : '';
+  if (since) lines.push(`user since ${escapeHtml(since)}`);
 
   if (event.app_user_id) {
-    lines.push(`👤 <code>${escapeHtml(shortUser(event.app_user_id))}</code>`);
+    lines.push('');
+    lines.push('App User ID');
+    lines.push(`<code>${escapeHtml(maskUserId(event.app_user_id))}</code>`);
   }
 
-  if (event.cancel_reason) {
-    lines.push(`💬 <i>${escapeHtml(event.cancel_reason)}</i>`);
-  } else if (event.expiration_reason) {
-    lines.push(`💬 <i>${escapeHtml(event.expiration_reason)}</i>`);
-  }
-
-  if (bundle && bundle !== '—') {
-    lines.push(`<i>${escapeHtml(bundle)}</i>`);
-  }
-
-  if (dailyTotalUsd != null) {
-    lines.push(
-      `\n<i>Today: ${escapeHtml(formatUsd(dailyTotalUsd))} net</i>`
-    );
-  }
+  lines.push('');
+  lines.push(`<b>${escapeHtml(activityLine(event))}</b>`);
+  const when = monthDay(event.event_timestamp_ms || Date.now());
+  const sandbox = (event.environment || '').toUpperCase() === 'SANDBOX';
+  const where = [when, 'App Store', sandbox ? 'Sandbox' : null].filter(Boolean).join(' · ');
+  lines.push(escapeHtml(where));
 
   return lines.join('\n');
 }

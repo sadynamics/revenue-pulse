@@ -1357,6 +1357,211 @@ export function newSubscribers({
   };
 }
 
+const PLAN_ORDER = ['weekly', 'monthly', 'yearly'];
+const PLAN_LABEL = { weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly' };
+const PLAN_CAP = { weekly: 16, monthly: 12, yearly: 18 };
+const PAID_PLAN_TYPES = new Set(['INITIAL_PURCHASE', 'RENEWAL', 'NON_RENEWING_PURCHASE']);
+
+function planOfPeriod(period) {
+  if (period === 'WEEKLY') return 'weekly';
+  if (period === 'MONTHLY') return 'monthly';
+  if (period === 'ANNUAL' || period === 'YEARLY') return 'yearly';
+  return null;
+}
+
+function keptPeriods(plan, startMs, endMs) {
+  const elapsed = Math.max(0, endMs - startMs);
+  if (plan === 'weekly') return Math.max(1, Math.floor(Math.max(0, elapsed - 1) / (7 * DAY_MS)) + 1);
+  const end = new Date(endMs - 1);
+  const start = new Date(startMs);
+  let months = (end.getUTCFullYear() - start.getUTCFullYear()) * 12 + (end.getUTCMonth() - start.getUTCMonth());
+  if (end.getUTCDate() < start.getUTCDate()) months -= 1;
+  return Math.max(1, months + 1);
+}
+
+function medianOf(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2) return sorted[mid];
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function emptyPlan(id) {
+  return {
+    id,
+    label: PLAN_LABEL[id],
+    timing: id === 'weekly' ? 'week' : 'month',
+    subscriptions: 0,
+    active: 0,
+    stopped: 0,
+    switched: 0,
+    revenue: 0,
+    stopped_revenue: 0,
+    payments: 0,
+    revenues: [],
+    stopped_revenues: [],
+    counts: new Map(),
+  };
+}
+
+/**
+ * When each plan is cancelled, and the cash collected per subscription.
+ * Weekly timing is the week of the subscription. Monthly and yearly timing
+ * are calendar months since that subscription started. Revenue is net of refunds.
+ */
+export function planLtv({ appId = null, env = 'production' } = {}) {
+  const now = Date.now();
+  const fA = appFilter(appId);
+  const fE = envFilter(env);
+  const rows = db.prepare(`
+    SELECT app_id, app_user_id, type, period_type, price_usd, event_timestamp_ms, expiration_at_ms
+    FROM events
+    WHERE event_timestamp_ms > 0
+      AND type IN ('INITIAL_PURCHASE','RENEWAL','NON_RENEWING_PURCHASE','REFUND','CANCELLATION','EXPIRATION')
+      ${fA.sql}${fE.sql}
+    ORDER BY app_id, app_user_id, event_timestamp_ms, id
+  `).all(...fA.params, ...fE.params);
+
+  const plans = new Map(PLAN_ORDER.map((id) => [id, emptyPlan(id)]));
+  const byApp = new Map();
+  let currentKey = null;
+  let spell = null;
+  const spells = [];
+
+  const closeSpell = (reason, endMs) => {
+    if (!spell) return;
+    spell.reason = reason;
+    spell.endMs = endMs || null;
+    spells.push(spell);
+    spell = null;
+  };
+
+  const flushUser = () => {
+    if (!spell) return;
+    if (spell.cancelMs) closeSpell('cancelled', spell.cancelMs);
+    else if (spell.expiration && spell.expiration <= now) closeSpell('lapsed', spell.expiration);
+    else closeSpell('active', null);
+  };
+
+  for (const ev of rows) {
+    const key = `${ev.app_id || ''}\0${ev.app_user_id || ''}`;
+    if (key !== currentKey) {
+      flushUser();
+      currentKey = key;
+    }
+    const plan = planOfPeriod(ev.period_type);
+    if (PAID_PLAN_TYPES.has(ev.type) && plan) {
+      if (spell && spell.plan !== plan) closeSpell('switched', ev.event_timestamp_ms);
+      if (!spell) {
+        spell = {
+          plan,
+          appId: ev.app_id || '',
+          userKey: key,
+          start: ev.event_timestamp_ms,
+          revenue: 0,
+          payments: 0,
+          cancelMs: null,
+          expiration: null,
+        };
+      }
+      spell.payments += 1;
+      spell.revenue += Number(ev.price_usd) || 0;
+      if (ev.expiration_at_ms) spell.expiration = ev.expiration_at_ms;
+    } else if (ev.type === 'REFUND') {
+      const previous = spells[spells.length - 1];
+      const target = spell?.userKey === key ? spell : (previous?.userKey === key ? previous : null);
+      if (target) target.revenue -= Math.abs(Number(ev.price_usd) || 0);
+    } else if (ev.type === 'CANCELLATION' && spell && !spell.cancelMs) {
+      spell.cancelMs = ev.event_timestamp_ms;
+    } else if (ev.type === 'EXPIRATION' && spell) {
+      closeSpell(spell.cancelMs ? 'cancelled' : 'expired', spell.cancelMs || ev.event_timestamp_ms);
+    }
+  }
+  flushUser();
+
+  for (const item of spells) {
+    const bucket = plans.get(item.plan);
+    const revenue = Number(item.revenue) || 0;
+    bucket.subscriptions += 1;
+    bucket.revenue += revenue;
+    bucket.payments += item.payments || 0;
+    bucket.revenues.push(revenue);
+    if (item.reason === 'active') bucket.active += 1;
+    else if (item.reason === 'switched') bucket.switched += 1;
+    else {
+      bucket.stopped += 1;
+      bucket.stopped_revenue += revenue;
+      bucket.stopped_revenues.push(revenue);
+      const period = keptPeriods(item.plan, item.start, item.endMs || item.start);
+      const cap = PLAN_CAP[item.plan];
+      const slot = Math.min(period, cap + 1);
+      bucket.counts.set(slot, (bucket.counts.get(slot) || 0) + 1);
+    }
+    if (!byApp.has(item.appId)) byApp.set(item.appId, new Map(PLAN_ORDER.map((id) => [id, { subscriptions: 0, revenue: 0 }])));
+    const appPlan = byApp.get(item.appId).get(item.plan);
+    appPlan.subscriptions += 1;
+    appPlan.revenue += revenue;
+  }
+
+  const names = appNameMap();
+  const presentPlan = (bucket) => {
+    const cap = PLAN_CAP[bucket.id];
+    const unit = bucket.timing;
+    let running = 0;
+    const slots = [];
+    for (let period = 1; period <= cap; period += 1) slots.push(period);
+    if ((bucket.counts.get(cap + 1) || 0) > 0) slots.push(cap + 1);
+    const buckets = slots.map((period) => {
+      const count = bucket.counts.get(period) || 0;
+      running += count;
+      const overflow = period > cap;
+      return {
+        period,
+        label: overflow ? `${unit === 'week' ? 'Week' : 'Month'} ${cap}+` : `${unit === 'week' ? 'Week' : 'Month'} ${period}`,
+        count,
+        share_pct: bucket.stopped ? Number(((count / bucket.stopped) * 100).toFixed(1)) : 0,
+        cumulative_pct: bucket.stopped ? Number(((running / bucket.stopped) * 100).toFixed(1)) : 0,
+      };
+    });
+    return {
+      id: bucket.id,
+      label: bucket.label,
+      timing: bucket.timing,
+      subscriptions: bucket.subscriptions,
+      active: bucket.active,
+      stopped: bucket.stopped,
+      switched: bucket.switched,
+      revenue: money(bucket.revenue),
+      avg_ltv: bucket.subscriptions ? money(bucket.revenue / bucket.subscriptions) : 0,
+      median_ltv: money(medianOf(bucket.revenues)),
+      avg_stopped_ltv: bucket.stopped ? money(bucket.stopped_revenue / bucket.stopped) : 0,
+      avg_payments: bucket.subscriptions ? Number((bucket.payments / bucket.subscriptions).toFixed(2)) : 0,
+      buckets,
+    };
+  };
+
+  return {
+    basis: 'A subscription starts at its first paid charge. Week 1 or month 1 means it stopped before the first renewal. Yearly cancellations are counted in months. Average revenue is cash collected so far, after refunds, including subscriptions that are still paying.',
+    plans: PLAN_ORDER.map((id) => presentPlan(plans.get(id))),
+    by_app: [...byApp.entries()]
+      .map(([id, planMap]) => ({
+        app_id: id,
+        name: names.get(id) || id || 'Unknown',
+        plans: Object.fromEntries(PLAN_ORDER.map((planId) => {
+          const row = planMap.get(planId);
+          return [planId, {
+            subscriptions: row.subscriptions,
+            revenue: money(row.revenue),
+            avg_ltv: row.subscriptions ? money(row.revenue / row.subscriptions) : 0,
+          }];
+        })),
+      }))
+      .filter((row) => PLAN_ORDER.some((id) => row.plans[id].subscriptions > 0))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+  };
+}
+
 export function upcomingRenewals(hours = 168, appId = null, env = 'production') {
   const now = Date.now();
   const until = now + hours * 60 * 60 * 1000;

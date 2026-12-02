@@ -2334,6 +2334,162 @@ async function renderInsights() {
   });
 }
 
+async function renderLifetime() {
+  const data = await api('/plan-ltv');
+  const plans = data.plans || [];
+  const ranked = plans.filter((plan) => plan.subscriptions > 0).sort((a, b) => b.avg_ltv - a.avg_ltv);
+  const best = ranked[0];
+  const isSandbox = STATE.env === 'sandbox';
+  const isAllEnv = STATE.env === 'all';
+  setTitle('Lifetime', 'When each plan is cancelled, and which one collects more');
+
+  const timingNote = {
+    weekly: 'Week 1 is a weekly subscription that stopped before the first renewal.',
+    monthly: 'Month 1 is a monthly subscription that stopped before the first renewal.',
+    yearly: 'Months are counted from the yearly charge. Month 1 stopped before a full month had passed. Cancelling in month 2 still keeps the yearly payment.',
+  };
+
+  $('#page').innerHTML = `
+    ${isSandbox ? envBanner('sandbox') : ''}
+    ${isAllEnv ? envBanner('all') : ''}
+    <section class="card">
+      <p class="note">${escapeHtml(data.basis)}</p>
+      ${best ? `<p class="mt-3 font-medium">${escapeHtml(best.label)} has collected the most so far: ${fmtMoney(best.avg_ltv)} per subscription.</p>` : ''}
+    </section>
+
+    <section class="grid grid-cols-1 md:grid-cols-3 gap-4">
+      ${plans.map((plan) => `
+        <div class="kpi">
+          <div class="kpi-label">${escapeHtml(plan.label)} average</div>
+          <div class="kpi-value">${fmtMoney(plan.avg_ltv)}</div>
+          <div class="kpi-delta">${fmtNum(plan.subscriptions)} subscriptions · median ${fmtMoney(plan.median_ltv)}</div>
+        </div>
+      `).join('')}
+    </section>
+
+    <section class="card">
+      <div class="flex items-center justify-between gap-3 mb-3">
+        <h3 class="font-semibold">Collected per subscription</h3>
+        <button type="button" class="btn-ghost" id="csv-ltv">CSV</button>
+      </div>
+      <div class="h-64"><canvas id="ltvCompare"></canvas></div>
+    </section>
+
+    <section class="card">
+      <div class="overflow-x-auto">
+        <table class="table">
+          <thead><tr>
+            <th>Plan</th><th class="text-right">Subscriptions</th><th class="text-right">Still paying</th>
+            <th class="text-right">Stopped</th><th class="text-right">Switched plan</th>
+            <th class="text-right">Avg collected</th><th class="text-right">Median</th>
+            <th class="text-right">Avg after stopping</th><th class="text-right">Avg charges</th>
+          </tr></thead>
+          <tbody>
+            ${plans.map((plan) => `<tr>
+              <td class="font-medium">${escapeHtml(plan.label)}</td>
+              <td class="text-right">${fmtNum(plan.subscriptions)}</td>
+              <td class="text-right">${fmtNum(plan.active)}</td>
+              <td class="text-right">${fmtNum(plan.stopped)}</td>
+              <td class="text-right">${fmtNum(plan.switched)}</td>
+              <td class="text-right font-semibold">${fmtMoney(plan.avg_ltv)}</td>
+              <td class="text-right">${fmtMoney(plan.median_ltv)}</td>
+              <td class="text-right">${plan.stopped ? fmtMoney(plan.avg_stopped_ltv) : '—'}</td>
+              <td class="text-right">${plan.avg_payments.toFixed(2)}</td>
+            </tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    ${plans.map((plan) => `
+      <section class="card">
+        <h3 class="font-semibold">${escapeHtml(plan.label)} cancellations</h3>
+        <p class="note mt-1 mb-3">${escapeHtml(timingNote[plan.id])}</p>
+        ${plan.stopped ? `
+          <div class="overflow-x-auto">
+            <table class="table">
+              <thead><tr>
+                <th>${plan.timing === 'week' ? 'Week' : 'Month'}</th>
+                <th class="text-right">Stopped</th>
+                <th class="text-right">Share</th>
+                <th>Of those who stopped</th>
+                <th class="text-right">Cumulative</th>
+              </tr></thead>
+              <tbody>
+                ${plan.buckets.map((bucket) => `<tr>
+                  <td class="font-medium">${escapeHtml(bucket.label)}</td>
+                  <td class="text-right">${fmtNum(bucket.count)}</td>
+                  <td class="text-right">${fmtPct(bucket.share_pct, 1)}</td>
+                  <td><div class="share"><span class="share-bar"><span style="width:${Math.max(0, Math.min(100, bucket.share_pct))}%"></span></span></div></td>
+                  <td class="text-right">${fmtPct(bucket.cumulative_pct, 1)}</td>
+                </tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        ` : emptyState(plan.subscriptions ? 'No one on this plan has stopped yet. The average above is from subscriptions that are still running.' : 'No subscriptions on this plan.')}
+      </section>
+    `).join('')}
+
+    ${data.by_app.length > 1 ? `
+      <section class="card">
+        <h3 class="font-semibold mb-3">Average by app</h3>
+        <div class="overflow-x-auto">
+          <table class="table">
+            <thead><tr>
+              <th>App</th>
+              <th class="text-right">Weekly</th><th class="text-right">Weekly subs</th>
+              <th class="text-right">Monthly</th><th class="text-right">Monthly subs</th>
+              <th class="text-right">Yearly</th><th class="text-right">Yearly subs</th>
+            </tr></thead>
+            <tbody>
+              ${data.by_app.map((app) => `<tr>
+                <td class="font-medium">${escapeHtml(app.name)}</td>
+                <td class="text-right">${fmtMoney(app.plans.weekly.avg_ltv)}</td>
+                <td class="text-right">${fmtNum(app.plans.weekly.subscriptions)}</td>
+                <td class="text-right">${fmtMoney(app.plans.monthly.avg_ltv)}</td>
+                <td class="text-right">${fmtNum(app.plans.monthly.subscriptions)}</td>
+                <td class="text-right">${fmtMoney(app.plans.yearly.avg_ltv)}</td>
+                <td class="text-right">${fmtNum(app.plans.yearly.subscriptions)}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    ` : ''}
+  `;
+
+  $('#csv-ltv')?.addEventListener('click', () => {
+    const rows = [];
+    for (const plan of plans) {
+      rows.push([plan.label, 'summary', '', plan.subscriptions, plan.active, plan.stopped, plan.avg_ltv, plan.median_ltv, plan.avg_stopped_ltv]);
+      for (const bucket of plan.buckets) {
+        rows.push([plan.label, 'stopped', bucket.label, bucket.count, '', '', '', '', '', bucket.share_pct, bucket.cumulative_pct]);
+      }
+    }
+    downloadCsv(
+      'plan-lifetime.csv',
+      ['plan', 'row', 'period', 'count', 'active', 'stopped', 'avg_ltv', 'median_ltv', 'avg_stopped_ltv', 'share_pct', 'cumulative_pct'],
+      rows,
+    );
+  });
+
+  charts.ltvCompare = new Chart($('#ltvCompare'), {
+    type: 'bar',
+    data: {
+      labels: plans.map((plan) => plan.label),
+      datasets: [
+        { label: 'Average collected', data: plans.map((plan) => plan.avg_ltv), backgroundColor: '#7c5cff' },
+        { label: 'Median', data: plans.map((plan) => plan.median_ltv), backgroundColor: '#6ee7b7' },
+        { label: 'Average after stopping', data: plans.map((plan) => plan.avg_stopped_ltv), backgroundColor: '#fbbf24' },
+      ],
+    },
+    options: {
+      ...chartBaseOpts(),
+      plugins: { tooltip: { callbacks: { label: (item) => `${item.dataset.label}: ${fmtMoney(item.raw)}` } } },
+    },
+  });
+}
+
 // ============================================================
 // ROUTER
 // ============================================================
@@ -2347,6 +2503,7 @@ const routes = {
   churn:       renderChurn,
   products:    renderProducts,
   revenue:     renderRevenue,
+  lifetime:    renderLifetime,
   insights:    renderInsights,
   geography:   renderGeography,
   debug:       renderDebug,

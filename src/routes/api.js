@@ -136,6 +136,10 @@ api.get('/revenue', (req, res) => {
   }));
 });
 
+api.get('/plan-ltv', (req, res) => {
+  res.json(analytics.planLtv({ appId: pickApp(req)?.id || null, env: pickEnv(req) }));
+});
+
 api.get('/insights', (req, res) => {
   const appId = pickApp(req)?.id || null;
   const env = pickEnv(req);

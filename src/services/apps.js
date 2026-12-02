@@ -226,10 +226,13 @@ export function reloadApps() {
     });
   }
 
-  if (apps.length === 0) {
+  hydrateDiscoveredApps();
+  discoverBundlesFromEvents();
+  const loaded = getApps();
+  if (loaded.length === 0) {
     console.warn('[apps] No apps configured. Set APPS_CONFIG (JSON array) or legacy APPSTORE_* env vars.');
   } else {
-    console.log(`[apps] Loaded ${apps.length} app(s): ${apps.map(a => `${a.id}(${a.bundle_id})`).join(', ')}`);
+    console.log(`[apps] Loaded ${loaded.length} app(s): ${loaded.map(a => `${a.id}(${a.bundle_id})`).join(', ')}`);
   }
 
   // After reloading, rows that had NULL app_id (e.g. before the migration ran
@@ -281,6 +284,140 @@ export function resolveAppForBundleId(bundleId, { strict = false } = {}) {
   if (exact) return exact;
   if (strict) return null;
   return getDefaultApp();
+}
+
+function labelFromBundle(bundleId) {
+  const last = String(bundleId).split('.').filter(Boolean).pop() || bundleId;
+  return last.split(/[-_]+/).filter(Boolean).map((word) => {
+    if (word.length > 1 && word === word.toUpperCase()) return word;
+    return word.charAt(0).toUpperCase() + word.slice(1);
+  }).join(' ');
+}
+
+function idFromBundle(bundleId) {
+  const last = String(bundleId).split('.').filter(Boolean).pop() || bundleId;
+  const base = last.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'app';
+  if (!_byId.has(base) || _byId.get(base).bundle_id === bundleId) return base;
+  let n = 2;
+  while (_byId.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
+function validBundleId(bundleId) {
+  return typeof bundleId === 'string' && /^[A-Za-z0-9][A-Za-z0-9.-]{2,200}$/.test(bundleId) && bundleId.includes('.');
+}
+
+function registerApp(app) {
+  _byId.set(app.id, app);
+  _byBundleId.set(app.bundle_id, app);
+  upsertAppStmt.run({
+    id: app.id,
+    name: app.name,
+    bundle_id: app.bundle_id,
+    environment: app.environment,
+    created_at_ms: Date.now(),
+  });
+}
+
+function discoverBundlesFromEvents() {
+  let rows;
+  try {
+    rows = db.prepare(`
+      SELECT json_extract(raw_json, '$.data.bundleId') AS bundle,
+             json_extract(raw_json, '$.data.environment') AS environment
+      FROM events
+      WHERE json_extract(raw_json, '$.data.bundleId') IS NOT NULL
+      GROUP BY bundle, environment
+    `).all();
+  } catch (err) {
+    console.warn(`[apps] bundle discovery scan failed: ${err.message}`);
+    return;
+  }
+  const production = new Set();
+  const sandbox = new Set();
+  for (const row of rows) {
+    if (!row.bundle || _byBundleId.has(row.bundle)) continue;
+    if (String(row.environment || '').toUpperCase() === 'SANDBOX') sandbox.add(row.bundle);
+    else production.add(row.bundle);
+  }
+  for (const bundle of production) ensureAppForBundle(bundle, 'Production');
+  for (const bundle of sandbox) {
+    if (_byBundleId.has(bundle)) continue;
+    ensureAppForBundle(bundle, 'Sandbox');
+  }
+}
+
+function hydrateDiscoveredApps() {
+  const globals = readGlobalCredentials();
+  const rows = db.prepare(`SELECT id, name, bundle_id, environment FROM apps`).all();
+  for (const row of rows) {
+    if (!row.bundle_id || _byBundleId.has(row.bundle_id)) continue;
+    const app = normalizeApp(row, globals);
+    if (!app) continue;
+    _byId.set(app.id, app);
+    _byBundleId.set(app.bundle_id, app);
+  }
+}
+
+function adoptEventsForBundle(bundleId, appId) {
+  const needle = `"bundleId":"${bundleId}"`;
+  const rows = db.prepare(`
+    SELECT id, app_id, app_user_id
+    FROM events
+    WHERE instr(raw_json, ?) > 0 AND app_id != ?
+  `).all(needle, appId);
+  if (!rows.length) return { events: 0, subscribers: 0, notifications: 0 };
+
+  const moveEvent = db.prepare(`UPDATE events SET app_id = ? WHERE id = ?`);
+  const moveNotif = db.prepare(`UPDATE notifications SET app_id = ? WHERE event_id = ?`);
+  const remaining = db.prepare(`SELECT COUNT(*) AS c FROM events WHERE app_id = ? AND app_user_id = ?`);
+  const moveSub = db.prepare(`UPDATE subscribers SET app_id = ? WHERE app_id = ? AND app_user_id = ?`);
+  const subExists = db.prepare(`SELECT 1 AS x FROM subscribers WHERE app_id = ? AND app_user_id = ?`);
+  let notifications = 0;
+  let subscribers = 0;
+  const users = new Map();
+
+  const run = db.transaction(() => {
+    for (const row of rows) {
+      moveEvent.run(appId, row.id);
+      notifications += moveNotif.run(appId, row.id).changes;
+      if (row.app_user_id) users.set(`${row.app_id}\0${row.app_user_id}`, [row.app_id, row.app_user_id]);
+    }
+    for (const [oldApp, user] of users.values()) {
+      if (remaining.get(oldApp, user).c > 0) continue;
+      if (subExists.get(appId, user)) continue;
+      subscribers += moveSub.run(appId, oldApp, user).changes;
+    }
+  });
+  run();
+  return { events: rows.length, subscribers, notifications };
+}
+
+/**
+ * A notification for a bundle we have not configured becomes its own app.
+ * Team API credentials are reused, and events previously filed under another
+ * app because the bundle was unknown are moved across.
+ */
+export function ensureAppForBundle(bundleId, environment) {
+  if (!validBundleId(bundleId)) return null;
+  const existing = getAppByBundleId(bundleId);
+  if (existing) return existing;
+
+  const app = normalizeApp({
+    id: idFromBundle(bundleId),
+    name: labelFromBundle(bundleId),
+    bundle_id: bundleId,
+    environment: environment || 'Production',
+  }, readGlobalCredentials());
+  if (!app) return null;
+
+  registerApp(app);
+  const moved = adoptEventsForBundle(bundleId, app.id);
+  console.log(
+    `[apps] discovered ${bundleId} as ${app.id} (${app.name}); ` +
+    `moved ${moved.events} events, ${moved.subscribers} subscribers, ${moved.notifications} notifications`
+  );
+  return app;
 }
 
 /** Public-safe app metadata (no secrets) for the API. */

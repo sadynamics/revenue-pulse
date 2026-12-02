@@ -119,9 +119,9 @@ Per-app alanlar (referans):
 
 ### Webhook routing & strict mode
 
-- Apple `signedPayload` decode edilir, içindeki `data.bundleId` ile `APPS_CONFIG`'teki `bundle_id` eşleşir.
-- Eşleşme yoksa **default app**'e (registry'deki ilk app) düşer ve `[webhook] unknown bundleId ... falling back to default` warning loglanır.
-- Bilinmeyen bundle'lardan gelen webhook'ları reddetmek için `STRICT_BUNDLE_ID=true` set edin (HTTP 400 döner).
+- Apple `signedPayload` decode edilir, içindeki `data.bundleId` ile kayıtlı `bundle_id` eşleşir.
+- Eşleşme yoksa uygulama otomatik eklenir. Ad, bundle id'nin son parçasından üretilir (`collabrains.Tivim-IPTV-Player` → Tivim IPTV Player). Daha önce başka bir app'e yazılmış kayıtlar bu app'e taşınır.
+- Bildirimde bundle id yoksa istek default app'e düşer. `STRICT_BUNDLE_ID=true` yalnızca bu durumda reddeder.
 - App Store Connect'te her uygulamada aynı webhook URL'i kullanılabilir, çünkü routing payload içeriğinden yapılır.
 
 ### UI

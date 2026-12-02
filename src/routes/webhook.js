@@ -3,7 +3,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { processEvent } from '../services/events.js';
 import { decodeNotification, mapNotification } from '../services/appstore.js';
 import { maybeBackfillInBackground } from '../services/backfill.js';
-import { resolveAppForBundleId, getApps } from '../services/apps.js';
+import { resolveAppForBundleId, getApps, getAppByBundleId, ensureAppForBundle } from '../services/apps.js';
 
 export const webhook = Router();
 
@@ -36,8 +36,10 @@ function handleAppleNotification(signedPayload, { verify }) {
   }
 
   // Resolve which app this notification belongs to via bundleId.
+  // An unknown bundle becomes its own app instead of landing on the default one.
   const bundleId = decoded.data?.bundleId || null;
-  const app = resolveAppForBundleId(bundleId, { strict: STRICT_BUNDLE_ID });
+  const app = (bundleId && (getAppByBundleId(bundleId) || ensureAppForBundle(bundleId, decoded.data?.environment)))
+    || resolveAppForBundleId(bundleId, { strict: STRICT_BUNDLE_ID });
   if (!app) {
     const apps = getApps();
     const reason = apps.length === 0
@@ -140,7 +142,8 @@ webhook.post('/test', (req, res) => {
       const bundleId = body.data?.bundleId || null;
       const app = overrideAppId
         ? resolveAppForBundleId(null, { strict: false }) // overrideAppId path below
-        : resolveAppForBundleId(bundleId, { strict: false });
+        : (bundleId && (getAppByBundleId(bundleId) || ensureAppForBundle(bundleId, body.data?.environment)))
+          || resolveAppForBundleId(bundleId, { strict: false });
       const targetApp = overrideAppId
         ? (getApps().find(a => a.id === overrideAppId) || app)
         : app;

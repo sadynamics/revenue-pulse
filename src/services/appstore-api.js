@@ -160,6 +160,10 @@ async function applePost(path, body = {}, opts = {}) {
   return appleRequest('POST', path, { body, ...opts });
 }
 
+async function applePut(path, body = {}, opts = {}) {
+  return appleRequest('PUT', path, { body, ...opts });
+}
+
 // ---------------------------------------------------------------
 // Public API (each accepts { app, environment, ... } where app is the app id or object)
 // ---------------------------------------------------------------
@@ -228,6 +232,14 @@ export async function getRefundHistory(transactionId, opts = {}) {
     if (!revision) break;
   }
   return all;
+}
+
+export async function sendConsumptionInformation(transactionId, body, opts = {}) {
+  return applePut(
+    `/inApps/v1/transactions/consumption/${encodeURIComponent(transactionId)}`,
+    body,
+    { app: opts.app, environment: opts.environment }
+  );
 }
 
 export async function requestTestNotification(opts = {}) {

@@ -4,6 +4,7 @@ import { processEvent } from '../services/events.js';
 import { decodeNotification, mapNotification } from '../services/appstore.js';
 import { maybeBackfillInBackground } from '../services/backfill.js';
 import { resolveAppForBundleId, getApps, getAppByBundleId, ensureAppForBundle } from '../services/apps.js';
+import { forwardToMomo, respondToConsumption } from '../services/consumption.js';
 
 export const webhook = Router();
 
@@ -81,7 +82,7 @@ function handleAppleNotification(signedPayload, { verify }) {
     maybeBackfillInBackground(otid, insertedCount, app);
   }
 
-  return { decoded, results, app };
+  return { decoded, results, app, event: internal[0] || null };
 }
 
 /**
@@ -89,12 +90,19 @@ function handleAppleNotification(signedPayload, { verify }) {
  * Request: POST { "signedPayload": "<JWS>" }
  * Response: 200 OK (Apple retries on non-2xx)
  */
-webhook.post('/', (req, res) => {
+webhook.post('/', async (req, res) => {
   try {
     const { signedPayload } = req.body || {};
-    const { decoded, results, app } = handleAppleNotification(signedPayload, {
+    const { decoded, results, app, event } = handleAppleNotification(signedPayload, {
       verify: !SKIP_VERIFICATION,
     });
+    const fromMomo = (req.get('x-forwarded-by') || '') === 'momo';
+    if (!fromMomo) {
+      await forwardToMomo(app, signedPayload);
+    }
+    if (decoded.notificationType === 'CONSUMPTION_REQUEST') {
+      await respondToConsumption({ app, event });
+    }
     const duplicates = results.filter(r => r.duplicate).length;
     return res.status(200).json({
       ok: true,

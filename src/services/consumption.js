@@ -6,7 +6,14 @@ import { sendConsumptionInformation } from './appstore-api.js';
  * https://developer.apple.com/documentation/appstoreserverapi/send-consumption-information
  *
  * Play time is not tracked, so it is always undeclared (0). Dollar buckets come
- * from events we already stored. Credit use comes from the app's own server.
+ * from events we already stored. How the purchase was used comes from the app's own server.
+ *
+ * Apps with their own server ("partners"):
+ * - Momosi, from MOMO_BUNDLE_ID / MOMO_NOTIFY_URL / MOMO_CONSUMPTION_URL / MOMO_INTERNAL_SECRET.
+ * - Any others, from CONSUMPTION_PARTNERS: a JSON array of
+ *   {"bundle_id", "notify_url", "consumption_url", "secret"}.
+ * Each gets Apple's notifications forwarded to notify_url, and is asked at consumption_url
+ * (Bearer secret) how a purchase was used when Apple sends a CONSUMPTION_REQUEST.
  */
 
 const MOMO_BUNDLE_ID = () => (process.env.MOMO_BUNDLE_ID || 'collabrains.Momo-AI').trim();
@@ -17,6 +24,43 @@ export function momoBundleId() {
 
 export function isMomoApp(app) {
   return !!app && app.bundle_id === MOMO_BUNDLE_ID();
+}
+
+const env = (k) => (process.env[k] || '').trim();
+
+function otherPartners() {
+  const raw = env('CONSUMPTION_PARTNERS');
+  if (!raw) return [];
+  try {
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list.filter(p => p && typeof p.bundle_id === 'string') : [];
+  } catch {
+    console.warn('[consumption] CONSUMPTION_PARTNERS is not valid JSON; ignored');
+    return [];
+  }
+}
+
+/** The app's own server, if it has one: where to forward notifications and ask about use. */
+export function partnerFor(app) {
+  if (!app) return null;
+  if (isMomoApp(app)) {
+    return {
+      name: 'momo',
+      bundle_id: MOMO_BUNDLE_ID(),
+      notify_url: env('MOMO_NOTIFY_URL'),
+      consumption_url: env('MOMO_CONSUMPTION_URL'),
+      secret: env('MOMO_INTERNAL_SECRET'),
+    };
+  }
+  const p = otherPartners().find(x => x.bundle_id === app.bundle_id);
+  if (!p) return null;
+  return {
+    name: p.name || p.bundle_id,
+    bundle_id: p.bundle_id,
+    notify_url: String(p.notify_url || '').trim(),
+    consumption_url: String(p.consumption_url || '').trim(),
+    secret: String(p.secret || '').trim(),
+  };
 }
 
 function accountTenure(createdMs) {
@@ -85,11 +129,11 @@ function lifetimeDollars(appId, { originalTransactionId, appUserId, accountToken
   };
 }
 
-async function fetchMomoFacts(event) {
-  const url = (process.env.MOMO_CONSUMPTION_URL || '').trim();
-  const secret = (process.env.MOMO_INTERNAL_SECRET || '').trim();
+async function fetchFacts(partner, event) {
+  const url = partner.consumption_url;
+  const secret = partner.secret;
   if (!url || !secret) {
-    const err = new Error('momo_consumption_not_configured');
+    const err = new Error(`${partner.name}_consumption_not_configured`);
     err.status = 500;
     throw err;
   }
@@ -107,7 +151,7 @@ async function fetchMomoFacts(event) {
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) {
-    const err = new Error(`momo_consumption_http_${res.status}`);
+    const err = new Error(`${partner.name}_consumption_http_${res.status}`);
     err.status = 502;
     throw err;
   }
@@ -139,15 +183,16 @@ function buildBody(facts, dollars) {
 }
 
 /**
- * Ask Momosi how the purchase was used, then send that to Apple.
- * Throws when Momosi or Apple is unreachable so Apple retries within 12 hours.
+ * Ask the app's server how the purchase was used, then send that to Apple.
+ * Throws when that server or Apple is unreachable so Apple retries within 12 hours.
  * Skips (no throw) when the purchase is not tied to an account that agreed to the privacy policy.
  */
 export async function respondToConsumption({ app, event }) {
-  if (!isMomoApp(app)) return { sent: false, reason: 'not_momo' };
+  const partner = partnerFor(app);
+  if (!partner) return { sent: false, reason: 'no_partner' };
   if (!event?.transaction_id) return { sent: false, reason: 'no_transaction' };
 
-  const facts = await fetchMomoFacts(event);
+  const facts = await fetchFacts(partner, event);
   if (!facts?.found || facts.customerConsented !== true) {
     console.log(`[consumption] skipped app=${app.id} reason=${facts?.found ? 'no_consent' : 'unknown_account'}`);
     return { sent: false, reason: facts?.found ? 'no_consent' : 'unknown_account' };
@@ -168,9 +213,10 @@ export async function respondToConsumption({ app, event }) {
   return { sent: true, consumption: facts.consumption };
 }
 
-export async function forwardToMomo(app, signedPayload) {
-  if (!isMomoApp(app)) return true;
-  const url = (process.env.MOMO_NOTIFY_URL || '').trim();
+/** Hands Apple's notification on to the app's own server (it checks Apple's signature itself). */
+export async function forwardToPartner(app, signedPayload) {
+  const partner = partnerFor(app);
+  const url = partner?.notify_url;
   if (!url || !signedPayload) return true;
   const res = await fetch(url, {
     method: 'POST',
@@ -182,7 +228,7 @@ export async function forwardToMomo(app, signedPayload) {
     signal: AbortSignal.timeout(8000),
   });
   if (!res.ok) {
-    const err = new Error(`momo_forward_http_${res.status}`);
+    const err = new Error(`${partner.name}_forward_http_${res.status}`);
     err.status = 502;
     throw err;
   }

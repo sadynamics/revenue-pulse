@@ -4,7 +4,7 @@ import { processEvent } from '../services/events.js';
 import { decodeNotification, mapNotification } from '../services/appstore.js';
 import { maybeBackfillInBackground } from '../services/backfill.js';
 import { resolveAppForBundleId, getApps, getAppByBundleId, ensureAppForBundle } from '../services/apps.js';
-import { forwardToMomo, respondToConsumption } from '../services/consumption.js';
+import { forwardToPartner, respondToConsumption } from '../services/consumption.js';
 
 export const webhook = Router();
 
@@ -98,7 +98,7 @@ webhook.post('/', async (req, res) => {
     });
     const fromMomo = (req.get('x-forwarded-by') || '') === 'momo';
     if (!fromMomo) {
-      await forwardToMomo(app, signedPayload);
+      await forwardToPartner(app, signedPayload);
     }
     if (decoded.notificationType === 'CONSUMPTION_REQUEST') {
       await respondToConsumption({ app, event });
